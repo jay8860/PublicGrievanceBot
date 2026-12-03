@@ -244,3 +244,74 @@ def test_api_approves_a_pending_registration(db):
         assert approved["active"] is True
         assert approved["registration_status"] == "approved"
         assert client.get("/api/v2/officers?pending=true", headers=headers).json() == []
+
+
+# ------------------------------------------------------------- bot start-up
+def test_platform_handlers_register_without_error():
+    """Startup smoke: an exception here means the bot process never comes up.
+
+    (Regression: a duplicated block inside onboarding.register_handlers raised
+    NameError at boot, so the bot exited while the API kept running.)
+    """
+    from telegram.ext import Application
+
+    from core import bot_hooks
+
+    application = Application.builder().token("123456:dummy-token").build()
+    bot_hooks.register_platform_handlers(application)
+
+    groups = application.handlers
+    assert groups, "no handler groups registered"
+    assert all(len(handlers) > 0 for handlers in groups.values())
+
+
+class _FakeMessage:
+    def __init__(self):
+        self.welcome = None
+        self.replies = []
+
+    async def reply_html(self, text):
+        self.welcome = text
+
+    async def reply_text(self, text, **kwargs):
+        self.replies.append(text)
+
+
+class _FakeUpdate:
+    def __init__(self):
+        self.message = _FakeMessage()
+        self.effective_chat = type("Chat", (), {"id": 777})()
+        self.effective_user = type("User", (), {"mention_html": lambda self=None: "@citizen"})()
+
+
+class _FakeContext:
+    def __init__(self, args):
+        self.args = args
+        self.user_data = {}
+
+
+def test_bare_start_never_opens_officer_onboarding(db):
+    """A plain /start stays the citizen welcome - no officer account is begun."""
+    import asyncio
+
+    import bot
+
+    ensure_seed(db)
+    update, context = _FakeUpdate(), _FakeContext([])
+    asyncio.run(bot.start(update, context))
+
+    assert onboarding.STATE not in context.user_data
+    assert update.message.welcome and "Public Grievance" in update.message.welcome
+
+
+def test_invite_start_runs_onboarding_instead_of_the_welcome(db):
+    import asyncio
+
+    import bot
+
+    ensure_seed(db)
+    update, context = _FakeUpdate(), _FakeContext(["inv_unknown-token"])
+    asyncio.run(bot.start(update, context))
+
+    assert update.message.welcome is None            # citizen welcome skipped
+    assert any("not recognised" in reply for reply in update.message.replies)

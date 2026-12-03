@@ -84,6 +84,33 @@ pick one department for a village report. True ward-vs-GP boundary detection
 needs a map layer that the district has not supplied yet — until then the vision
 model's label decides, and an unmatched report goes to `NEEDS_REVIEW`.
 
+## If the bot looks dead
+
+`start.sh` launches `python bot.py &` next to uvicorn, so **a crashed bot does not
+take the service down** — Railway still shows "deployed", the dashboard works, and
+Telegram stays silent. Two causes, in order of likelihood:
+
+| Log line | Meaning | Fix |
+|---|---|---|
+| `NameError` / `Traceback ... in register_handlers` | a code regression at startup (fixed: duplicated block) | redeploy the current code |
+| `Conflict: terminated by other getUpdates request` | **two** processes polling the same token (e.g. a `worker` service from `Procfile` **and** `start.sh` both running the bot) | keep one: set `RUN_BOT_IN_WEB=false` on the web service if the bot has its own service, otherwise delete the worker service |
+| `TELEGRAM_BOT_TOKEN environment variable is missing or invalid` | variable not set / typo | set it in Variables |
+| `OPENROUTER_API_KEY environment variable is missing` | the bot refuses to start without triage | set the key |
+| `HTTP Request: POST .../getMe "401 Unauthorized"` | token revoked in BotFather | issue a new token |
+| `HTTP Request: POST .../getMe "200 OK"` then `Handlers registered ... starting polling` | **healthy** | — |
+
+Invitation links also need `TELEGRAM_BOT_USERNAME` (no `@`) so the dashboard can
+build `https://t.me/<bot>?start=inv_...`; without it only the raw token is shown.
+
+Quick check from the service shell:
+
+```bash
+python -c "import bot, core.onboarding, core.invites; print('imports fine')"
+python -c "from telegram.ext import Application; from core import bot_hooks; \
+a=Application.builder().token('123456:x').build(); \
+bot_hooks.register_platform_handlers(a); print('handlers fine')"
+```
+
 ## Still to decide (deliberately left in docs, not code)
 
 1. **PHE and Revenue ladders** — confirm the posts and their levels.
