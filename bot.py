@@ -556,6 +556,16 @@ def main() -> None:
         )
         raise SystemExit("OPENROUTER_API_KEY environment variable is missing.")
 
+    # The API and the bot share one database (the Railway volume). Creating the
+    # tables here means an officer link works even when the bot wins the race
+    # against the API process on a fresh volume.
+    try:
+        from core.db import init_db
+
+        init_db()
+    except Exception as exc:                     # never block the citizen flow
+        logging.error("Database not ready at bot startup: %s", exc)
+
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
     # Conversation Handler with States
@@ -591,6 +601,7 @@ def main() -> None:
 
     # Platform handlers: officer onboarding + complaint action buttons.
     bot_hooks.register_platform_handlers(application)
+    logging.info("Handlers registered (citizen flow + officer onboarding); starting polling.")
 
     # Run the bot
     application.run_polling()
