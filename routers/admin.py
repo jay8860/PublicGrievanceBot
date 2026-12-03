@@ -22,15 +22,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from core import escalation, media, service
+from core import designations, escalation, invites, media, service
 
 from core.audit import log_action
 from core.db import get_session
 from core.geo import OPEN_STATUSES
 from core.models import (Category, CitizenFeedback, Complaint, ComplaintHistory,
-                         ComplaintImage, Department, EscalationHistory,
-                         EscalationRule, InvitationCode, Officer,
-                         OfficerJurisdiction)
+                         ComplaintImage, Department, DepartmentDesignation,
+                         EscalationHistory, EscalationRule, InvitationCode, Officer,
+                         OfficerInviteLink, OfficerJurisdiction, OfficerRegistration)
 from core.security import (Principal, get_principal, hash_password,
                           require_admin, require_superadmin)
 
@@ -84,6 +84,30 @@ class OfficerIn(BaseModel):
     available: bool = True
     active: bool = True
     jurisdictions: List[JurisdictionIn] = []
+
+
+class DesignationIn(BaseModel):
+    department_id: str
+    name: str = Field(min_length=2, max_length=120)
+    name_hi: str = ""
+    level: int = Field(default=1, ge=1, le=4)
+    rank: int = Field(default=1, ge=1, le=50)
+    active: bool = True
+
+
+class DesignationPatch(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    name_hi: Optional[str] = None
+    level: Optional[int] = Field(default=None, ge=1, le=4)
+    rank: Optional[int] = Field(default=None, ge=1, le=50)
+    active: Optional[bool] = None
+
+
+class OfficerLinkIn(BaseModel):
+    department_id: Optional[str] = None       # None -> district-wide link
+    label: str = ""
+    ttl_hours: int = Field(default=72, ge=1, le=720)
+    max_uses: int = Field(default=10, ge=1, le=500)
 
 
 class OfficerPatch(BaseModel):
@@ -187,6 +211,16 @@ def department_out(db: Session, dept: Department) -> dict:
     }
 
 
+def designation_out(row: DepartmentDesignation) -> dict:
+    return {
+        "id": row.id, "department_id": row.department_id,
+        "name": row.name, "name_hi": row.name_hi,
+        "level": row.level, "rank": row.rank, "active": row.active,
+        # The dashboard may show this; the officer never sees it.
+        "needs_approval": designations.needs_approval(row.level),
+    }
+
+
 def officer_out(db: Session, officer: Officer) -> dict:
     scopes = (db.query(OfficerJurisdiction)
               .filter(OfficerJurisdiction.officer_id == officer.id).all())
@@ -197,6 +231,7 @@ def officer_out(db: Session, officer: Officer) -> dict:
                 .filter(Complaint.assigned_officer_id == officer.id,
                         Complaint.status.in_(("RESOLVED", "VERIFIED", "CLOSED"))).scalar() or 0)
     dept = db.get(Department, officer.department_id) if officer.department_id else None
+    registration = db.get(OfficerRegistration, officer.id)
     return {
         "id": officer.id, "full_name": officer.full_name,
         "designation": officer.designation, "employee_code": officer.employee_code,
@@ -212,6 +247,10 @@ def officer_out(db: Session, officer: Officer) -> dict:
                           for s in scopes],
         "reports_to_id": officer.reports_to_id,
         "available": officer.available, "active": officer.active,
+        # Self-registration metadata (None for officers created by an admin).
+        "registration_status": registration.status if registration else None,
+        "language": registration.language if registration else None,
+        "registered_at": _iso(registration.registered_at) if registration else None,
         "open_complaints": open_load, "resolved_complaints": resolved,
         "created_at": _iso(officer.created_at),
     }
@@ -416,11 +455,95 @@ def upsert_rule(department_id: str, payload: RuleIn, db: Session = Depends(get_s
     return {"department_id": department_id, **payload.model_dump()}
 
 
+# ------------------------------------------------------- posts (designations)
+@router.get("/departments/{department_id}/designations")
+def list_designations(department_id: str, db: Session = Depends(get_session),
+                      principal: Principal = Depends(get_principal)):
+    """The department's posts in seniority order, with the level each maps to."""
+    _dept(db, department_id)
+    return [designation_out(row)
+            for row in designations.for_department(db, department_id, active_only=False)]
+
+
+@router.post("/designations", status_code=201)
+def create_designation(payload: DesignationIn, db: Session = Depends(get_session),
+                       principal: Principal = Depends(require_admin)):
+    _dept(db, payload.department_id)
+    exists = (db.query(DepartmentDesignation.id)
+              .filter(DepartmentDesignation.department_id == payload.department_id,
+                      func.lower(DepartmentDesignation.name) == payload.name.lower())
+              .first())
+    if exists:
+        raise HTTPException(409, "That post already exists for this department")
+    row = DepartmentDesignation(department_id=payload.department_id, name=payload.name,
+                                name_hi=payload.name_hi, level=payload.level,
+                                rank=payload.rank, active=payload.active)
+    db.add(row)
+    log_action(db, "designation.create", actor_type="admin", actor_id=principal.username,
+               entity="designation", entity_id=row.id,
+               detail={"name": payload.name, "level": payload.level})
+    db.commit()
+    return designation_out(row)
+
+
+@router.patch("/designations/{designation_id}")
+def update_designation(designation_id: str, payload: DesignationPatch,
+                       db: Session = Depends(get_session),
+                       principal: Principal = Depends(require_admin)):
+    row = db.get(DepartmentDesignation, designation_id)
+    if not row:
+        raise HTTPException(404, "Designation not found")
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
+        setattr(row, field, value)
+    log_action(db, "designation.update", actor_type="admin", actor_id=principal.username,
+               entity="designation", entity_id=row.id, detail=changes)
+    db.commit()
+    return designation_out(row)
+
+
+# ------------------------------------------------------ officer invite links
+@router.get("/officer-links")
+def list_officer_links(db: Session = Depends(get_session),
+                       principal: Principal = Depends(require_admin)):
+    rows = (db.query(OfficerInviteLink)
+            .order_by(OfficerInviteLink.created_at.desc()).limit(100).all())
+    return {"bot_username": invites.bot_username(),
+            "items": [invites.out(row, db) for row in rows]}
+
+
+@router.post("/officer-links", status_code=201)
+def create_officer_link(payload: OfficerLinkIn, db: Session = Depends(get_session),
+                        principal: Principal = Depends(require_superadmin)):
+    """Mint an onboarding link. ``department_id`` empty -> district-wide."""
+    if payload.department_id:
+        _dept(db, payload.department_id)
+    link = invites.create(db, created_by=principal.username,
+                          department_id=payload.department_id or None,
+                          ttl_hours=payload.ttl_hours, max_uses=payload.max_uses,
+                          label=payload.label)
+    body = invites.out(link, db)
+    if not body["url"]:
+        body["note"] = ("Set TELEGRAM_BOT_USERNAME to get a clickable t.me link; "
+                        "until then only the token is shown.")
+    return body
+
+
+@router.post("/officer-links/{link_id}/revoke")
+def revoke_officer_link(link_id: str, db: Session = Depends(get_session),
+                        principal: Principal = Depends(require_superadmin)):
+    link = db.get(OfficerInviteLink, link_id)
+    if not link:
+        raise HTTPException(404, "Link not found")
+    return invites.out(invites.revoke(db, link, principal.username), db)
+
+
 # -------------------------------------------------------------------- officers
 @router.get("/officers")
 def list_officers(department_id: Optional[str] = Query(None),
                   level: Optional[int] = Query(None, ge=1, le=4),
                   active: Optional[bool] = Query(None),
+                  pending: Optional[bool] = Query(None),
                   db: Session = Depends(get_session),
                   principal: Principal = Depends(require_admin)):
     query = db.query(Officer)
@@ -430,6 +553,10 @@ def list_officers(department_id: Optional[str] = Query(None),
         query = query.filter(Officer.level == level)
     if active is not None:
         query = query.filter(Officer.active.is_(active))
+    if pending:
+        query = (query.join(OfficerRegistration,
+                            OfficerRegistration.officer_id == Officer.id)
+                 .filter(OfficerRegistration.status == "pending"))
     rows = query.order_by(Officer.level, Officer.full_name).all()
     return [officer_out(db, o) for o in rows]
 
@@ -500,6 +627,52 @@ def revoke_telegram(officer_id: str, db: Session = Depends(get_session),
     officer = _officer(db, officer_id)
     service.revoke_telegram_access(db, officer, "revoked by administrator", principal.username)
     return {"ok": True, "officer_id": officer.id, "telegram_connected": False}
+
+
+@router.post("/officers/{officer_id}/approve")
+def approve_officer(officer_id: str, db: Session = Depends(get_session),
+                    principal: Principal = Depends(require_admin)):
+    """Activate an officer who self-registered for a senior post (L3/L4)."""
+    officer = _officer(db, officer_id)
+    officer.active = True
+    officer.available = True
+    registration = db.get(OfficerRegistration, officer.id)
+    if registration:
+        registration.status = "approved"
+        registration.reviewed_by = principal.username
+        registration.reviewed_at = datetime.utcnow()
+    log_action(db, "officer.approve", actor_type="admin", actor_id=principal.username,
+               entity="officer", entity_id=officer.id,
+               detail={"designation": officer.designation, "level": officer.level})
+    db.commit()
+
+    # Tell the officer in the language they picked during onboarding.
+    if officer.telegram_chat_id:
+        from core import notify, onboarding
+        language = registration.language if registration and registration.language else "en"
+        notify.send(db, chat_id=officer.telegram_chat_id,
+                    text=onboarding.text(language, "approved"),
+                    kind="officer_approved", dedupe_key=f"approved:{officer.id}")
+    return officer_out(db, officer)
+
+
+@router.post("/officers/{officer_id}/reject")
+def reject_officer(officer_id: str, db: Session = Depends(get_session),
+                   principal: Principal = Depends(require_admin)):
+    """Decline a self-registration; the Telegram link is cut as well."""
+    officer = _officer(db, officer_id)
+    officer.active = False
+    officer.available = False
+    registration = db.get(OfficerRegistration, officer.id)
+    if registration:
+        registration.status = "rejected"
+        registration.reviewed_by = principal.username
+        registration.reviewed_at = datetime.utcnow()
+    log_action(db, "officer.reject", actor_type="admin", actor_id=principal.username,
+               entity="officer", entity_id=officer.id,
+               detail={"designation": officer.designation})
+    db.commit()
+    return officer_out(db, officer)
 
 
 @router.get("/officers/{officer_id}/codes")

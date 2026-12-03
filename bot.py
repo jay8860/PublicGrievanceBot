@@ -6,6 +6,8 @@ from datetime import datetime, timedelta
 
 from config import get_env
 from core import bot_hooks, triage
+from core import onboarding
+from core.invites import PREFIX as INVITE_PREFIX
 
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler
@@ -127,7 +129,18 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"Your Chat ID is: `{update.effective_chat.id}`", parse_mode='Markdown')
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int: # Changed return type for consistency
-    """Send a welcome message."""
+    """Send a welcome message - or start officer onboarding for an invite link.
+
+    Officer accounts are ONLY created through a link created in the dashboard
+    (``/start inv_<token>``). A bare ``/start`` stays the citizen welcome, so
+    nobody can self-appoint themselves as an officer by typing /start.
+    """
+    args = getattr(context, "args", None) or []
+    if args and str(args[0]).startswith(INVITE_PREFIX):
+        handled = await onboarding.begin(update, context, args[0])
+        if handled:
+            return ConversationHandler.END
+
     user = update.effective_user
     await update.message.reply_html(
         f"Hi {user.mention_html()}! \n\n"

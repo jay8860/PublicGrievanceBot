@@ -1,0 +1,94 @@
+# Officer onboarding (Telegram, invite-link only)
+
+Officers are created **only** through a link minted in the dashboard. A bare
+`/start` stays the citizen welcome, so nobody can appoint themselves.
+
+```
+Dashboard → Officers → Invite link
+   pick department (or leave empty for district-wide)
+   how many officers may use it, how long it stays valid
+   → https://t.me/<bot>?start=inv_<token>
+```
+
+The officer opens the link, and the bot walks them through:
+
+| Step | What the officer sees | What we store |
+|---|---|---|
+| 1 | **Choose your language** — English / हिंदी | `officer_registrations.language` |
+| 2 | Department (skipped when the link is department-scoped) | `officers.department_id` |
+| 3 | **Select your designation** — buttons from that department's ladder | `officers.designation` |
+| 4 | Send your full name | `officers.full_name` |
+| 5 | Which ward / block / village, or "Entire district" | `jurisdiction_type`, `jurisdiction_value`, `officer_jurisdictions` |
+| 6 | "You are registered" — designation, department, area. **No level.** | `officers.level` (hidden) |
+
+## The ladders (designation → level)
+
+Only four escalation stages exist, so several posts share a level. `rank` keeps
+the real seniority order for display.
+
+| Department | L1 | L2 | L3 | L4 |
+|---|---|---|---|---|
+| Electricity (CSEB / CSPDCL) | Lineman | Junior Engineer (JE) | Assistant Engineer (AE) | Executive Engineer (EE) |
+| PWD | Sub-Engineer | SDO | Executive Engineer (EE) | Collector |
+| SBM (Swachh Bharat Mission, Gramin) | Safai Karmachari | Cluster Coordinator (CC), Block Coordinator (BC) | CEO Janpad Panchayat, District Coordinator (DC) | CEO Zila Panchayat |
+| Municipal | Safai Karmachari, Sanitation Inspector | Health Officer | Chief Municipal Officer (CMO) | Collector |
+| **PHE** *(provisional)* | Lineman | Junior Engineer (JE) | Assistant Engineer (AE) | Executive Engineer (EE) |
+| **Revenue** *(provisional)* | Revenue Inspector | Nayab Tehsildar | Tehsildar | SDM, Collector |
+
+`PHE` and `Revenue` follow the pattern of the other engineering/revenue ladders
+and are marked provisional until the office confirms them — see "Still to decide".
+
+Editing a ladder does not require a deploy:
+`PATCH /api/v2/designations/{id}` with `{"level": 2}` (or rename / deactivate).
+Re-seeding on boot never overwrites an edited level.
+
+## Who needs approval
+
+* **L1 / L2 posts** (`Safai`, `JE`, `SDO`, `CC`, `BC`, …) activate immediately —
+  the invitation link is the authorisation.
+* **L3 / L4 posts** (`AE`, `EE`, `CMO`, `Collector`, `CEO ZP`) are created
+  **inactive** with `officer_registrations.status = "pending"` and appear in
+  **Officers → Status: Pending approval** with Approve / Reject buttons. Until
+  approved they receive nothing: routing only considers `active = true`.
+
+The rule lives in `core/designations.py` (`AUTO_APPROVE_MAX_LEVEL = 2`) so the
+API and the bot cannot disagree.
+
+## Link safety (why this scales)
+
+* token is 24 random characters — not enumerable, not guessable;
+* expires (default 72 h) and is use-limited (default 10), both overridable per link;
+* department-scoped links cannot create an officer in another department;
+* revocable at any time; every create / redeem / revoke is written to `audit_logs`
+  (`officer_link.create`, `officer_link.redeem`, `officer_link.revoke`);
+* one Telegram account maps to exactly one officer, and a second registration is
+  refused (`/officer` tells them to use their link, never to /start).
+
+## Level is never shown to the officer
+
+Designation replaced the level in every officer-facing string: assignment,
+escalation, reminder and detail messages (`core/notify.py`, `core/bot_hooks.py`),
+`/officer` status, and the onboarding confirmation. The dashboard still shows
+`L1…L4` on the Officers page and in complaint history.
+
+## Garbage routing note (Municipal vs SBM)
+
+Both handle sanitation by design:
+
+* urban wards → **Municipal** categories (`Sanitation`, `Cleanliness`, …);
+* Gram Panchayat areas → **SBM** categories (`Rural Garbage`, `Toilet / ODF`,
+  `Rural Sanitation`, `Rural Drainage`).
+
+The AI labels are deliberately distinct so `resolve_category()` cannot silently
+pick one department for a village report. True ward-vs-GP boundary detection
+needs a map layer that the district has not supplied yet — until then the vision
+model's label decides, and an unmatched report goes to `NEEDS_REVIEW`.
+
+## Still to decide (deliberately left in docs, not code)
+
+1. **PHE and Revenue ladders** — confirm the posts and their levels.
+2. **Food & PDS (खाद्य विभाग)** — the note has it struck out; not a department yet.
+3. **Ward vs GP boundary** — needs the district's ward/GP map to route
+   Municipal vs SBM automatically.
+4. **Officer notifications in Hindi** — onboarding is bilingual, but the
+   assignment/escalation templates are still English-only.

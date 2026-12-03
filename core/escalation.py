@@ -235,7 +235,7 @@ def _escalate(db: Session, complaint: Complaint, rule: EscalationRule, now: date
                        notify.escalation_message(complaint, target, reason, dept_name, cat_name),
                        "escalated", f"esc_msg:{complaint.id}:{to_level}")
         notify_citizen(db, complaint,
-                       f"⬆️ <b>Your complaint was escalated to level {to_level}.</b>",
+                       "⬆️ <b>Your complaint has been sent to a senior officer.</b>",
                        "citizen_escalated", f"cit_esc:{complaint.id}:{to_level}")
     else:
         # No officer at the next level: alert the fallback admin and park the
@@ -244,7 +244,7 @@ def _escalate(db: Session, complaint: Complaint, rule: EscalationRule, now: date
         complaint.status = "NEEDS_REVIEW"
         notify.send(db, chat_id=get_env("DEFAULT_OFFICER_CHAT_ID"),
                     kind="escalation_unrouted", complaint_id=complaint.id,
-                    text=(f"⚠️ <b>No L{to_level} officer configured</b> for ticket "
+                    text=(f"⚠️ <b>No officer configured for stage {to_level}</b> on ticket "
                           f"{complaint.ticket_ref}. Complaint parked for administrative review."),
                     dedupe_key=f"esc_unrouted:{complaint.id}:{to_level}")
 

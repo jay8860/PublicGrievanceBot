@@ -125,7 +125,8 @@ def assignment_message(complaint: Complaint, officer: Officer, department_name: 
         f"🗺 <a href=\"{complaint.map_link}\">Open map</a>\n"
         f"📝 {complaint.description[:200]}\n"
         f"⏰ <b>Resolve by:</b> {deadline_text(complaint)}\n"
-        f"👤 <b>Assigned to:</b> {officer.full_name} (L{officer.level})\n\n"
+        f"👤 <b>Assigned to:</b> {officer.full_name}"
+        f"{(' — ' + officer.designation) if officer.designation else ''}\n\n"
         "Use the buttons below, or reply to this message with an "
         "<b>after-resolution photo</b>."
     )
@@ -143,7 +144,8 @@ def escalation_message(complaint: Complaint, new_officer: Officer, reason: str,
         f"📍 <b>Location:</b> {location}\n"
         f"🗺 <a href=\"{complaint.map_link}\">Open map</a>\n"
         f"📝 {complaint.description[:200]}\n"
-        f"📈 <b>Escalated to:</b> L{new_officer.level} ({new_officer.full_name})\n"
+        f"📈 <b>Escalated to:</b> {new_officer.full_name}"
+        f"{(' — ' + new_officer.designation) if new_officer.designation else ''}\n"
         f"🧾 <b>Reason:</b> {reason}\n"
         f"⏰ <b>Resolve by:</b> {deadline_text(complaint)}"
     )
@@ -155,7 +157,8 @@ def reminder_message(complaint: Complaint, officer: Officer) -> str:
         f"🎫 <b>Ticket:</b> {complaint.ticket_ref}\n"
         f"📂 {complaint.description[:120]}\n"
         f"⏰ <b>Deadline:</b> {deadline_text(complaint)}\n"
-        f"👤 <b>Owner:</b> {officer.full_name} (L{officer.level})"
+        f"👤 <b>Owner:</b> {officer.full_name}"
+        f"{(' — ' + officer.designation) if officer.designation else ''}"
     )
 
 

@@ -329,3 +329,69 @@ class AuditLog(Base):
     )
 
 
+# ------------------------------------------------- officer posts and onboarding
+class DepartmentDesignation(Base):
+    """An official post (e.g. "Junior Engineer") and the level it maps to.
+
+    The officer picks a designation during Telegram onboarding; the level is
+    derived here and never shown to the officer. Designations sharing a level is
+    normal - the platform only has four escalation stages.
+    """
+    __tablename__ = "department_designations"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    department_id = Column(String(32), ForeignKey("departments.id", ondelete="CASCADE"),
+                           nullable=False)
+    name = Column(String(120), nullable=False)
+    name_hi = Column(String(120), default="")
+    level = Column(Integer, nullable=False, default=1)     # 1..4 escalation stage
+    rank = Column(Integer, nullable=False, default=1)      # order inside the ladder
+    active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=_now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("department_id", "name", name="uq_designation_dept_name"),
+        Index("ix_designation_dept", "department_id", "rank"),
+    )
+
+
+class OfficerInviteLink(Base):
+    """Link-only onboarding token.
+
+    An administrator creates one per department (or district-wide) and shares
+    ``https://t.me/<bot>?start=inv_<token>``. The token expires, is use-limited
+    and revocable, so nothing is open to the public and nothing has to be
+    re-issued by hand for every officer.
+    """
+    __tablename__ = "officer_invite_links"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    token = Column(String(40), unique=True, nullable=False)
+    label = Column(String(120), default="")
+    department_id = Column(String(32), ForeignKey("departments.id", ondelete="SET NULL"),
+                           nullable=True)      # NULL -> district-wide, officer picks
+    max_uses = Column(Integer, default=1, nullable=False)
+    uses = Column(Integer, default=0, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_by = Column(String(120), default="")
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=_now, nullable=False)
+
+    __table_args__ = (Index("ix_officer_link_token", "token"),)
+
+
+class OfficerRegistration(Base):
+    """Self-registration record: which link was used, language, approval state."""
+    __tablename__ = "officer_registrations"
+
+    officer_id = Column(String(32), ForeignKey("officers.id", ondelete="CASCADE"),
+                        primary_key=True)
+    link_id = Column(String(32), ForeignKey("officer_invite_links.id", ondelete="SET NULL"),
+                     nullable=True)
+    language = Column(String(8), default="en")            # en|hi
+    status = Column(String(20), default="pending")        # pending|approved|rejected
+    registered_at = Column(DateTime, default=_now, nullable=False)
+    reviewed_by = Column(String(120), default="")
+    reviewed_at = Column(DateTime, nullable=True)
+
+

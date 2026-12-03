@@ -62,6 +62,22 @@ export const OfficerApi = {
   invite: (id, ttlHours = 48) => http.post(`/officers/${id}/invitation`, { ttl_hours: ttlHours }),
   revokeTelegram: (id) => http.post(`/officers/${id}/revoke-telegram`),
   codes: (id) => http.get(`/officers/${id}/codes`),
+  approve: (id) => http.post(`/officers/${id}/approve`),
+  reject: (id) => http.post(`/officers/${id}/reject`),
+};
+
+// Official posts per department (designation -> level mapping).
+export const DesignationApi = {
+  list: (departmentId) => http.get(`/departments/${departmentId}/designations`),
+  create: (body) => http.post('/designations', body),
+  update: (id, body) => http.patch(`/designations/${id}`, body),
+};
+
+// Link-only officer onboarding tokens.
+export const LinkApi = {
+  list: () => http.get('/officer-links'),
+  create: (body) => http.post('/officer-links', body),
+  revoke: (id) => http.post(`/officer-links/${id}/revoke`),
 };
 
 export const ComplaintApi = {

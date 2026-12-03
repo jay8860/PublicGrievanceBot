@@ -183,6 +183,11 @@ host's dashboard before first deploy.
 `DATABASE_URL=sqlite:////data/grievance.db` / `MEDIA_ROOT=/data/media` values,
 first-boot seeding, photo archiving, backups and troubleshooting.
 
+**Officer onboarding (Telegram, invite-link only):** see
+[`OFFICER_ONBOARDING.md`](OFFICER_ONBOARDING.md) — the department/designation
+ladders and the level each maps to, the language-first bot flow, why a plain
+`/start` cannot create an officer, and which posts need administrator approval.
+
 ## Known limitations / what's still needed before a public district rollout
 
 - **Telegram-only.** Reach in Dhamtari will be limited by Telegram

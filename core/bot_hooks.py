@@ -73,8 +73,10 @@ def link_officer(chat_id, code: str) -> tuple[str, bool]:
         officer, error = service.redeem_invitation(db, code, chat_id)
         if error:
             return error, False
-        dept = officer.department_id
-        return (f"✅ Linked to <b>{officer.full_name}</b> (Level {officer.level}).\n"
+        # Never reveal the escalation level to an officer - designation is the
+        # only thing they are told about their own position.
+        rank = f" — {officer.designation}" if officer.designation else ""
+        return (f"✅ Linked to <b>{officer.full_name}</b>{rank}\n"
                 "You will now receive grievance assignments here."), True
     except Exception as exc:
         logger.error("Officer linking failed: %s", exc)
@@ -93,7 +95,7 @@ def resolve_from_officer(chat_id, ticket_ref: str, after_file_id: str) -> str:
         if not complaint:
             return ""
         if not officer or not service.officer_may_act(db, complaint, officer):
-            return "⛔ This complaint is outside your department/level."
+            return "⛔ This complaint is outside your department or area."
 
         result = service.resolve(db, complaint, officer=officer, after_file_id=after_file_id,
                                  notes="resolved from Telegram", actor_type="officer",
@@ -137,7 +139,7 @@ def _details_text(db, complaint: Complaint) -> str:
         f"🏢 {dept.name if dept else '-'}\n"
         f"📂 {cat.name if cat else '-'}\n"
         f"⚠️ Severity: {complaint.severity}\n"
-        f"📌 Status: {complaint.status} (L{complaint.level})\n"
+        f"📌 Status: {complaint.status}\n"
         f"📍 {complaint.area or 'Unknown'} {complaint.pincode or ''}\n"
         f"🗺 <a href=\"{complaint.map_link}\">Open map</a>\n"
         f"📝 {complaint.description[:250]}\n"
@@ -167,7 +169,8 @@ async def officer_callback(update, context) -> None:
             await query.answer("Complaint not found.", show_alert=True)
             return
         if not service.officer_may_act(db, complaint, officer):
-            await query.answer("This complaint is outside your department/level.", show_alert=True)
+            await query.answer("This complaint is outside your department or area.",
+                               show_alert=True)
             return
 
         if action == "ack":
@@ -195,12 +198,12 @@ async def officer_callback(update, context) -> None:
 
             from . import escalation
             if complaint.level >= escalation.MAX_LEVEL:
-                await query.answer("Already at the highest level.", show_alert=True)
+                await query.answer("This ticket cannot be escalated further.", show_alert=True)
                 return
             rule = escalation.get_rule(db, complaint.department_id, complaint.category_id)
             escalation._escalate(db, complaint, rule, datetime.utcnow())
             await query.answer("Escalated")
-            await _safe_edit(query, f"⬆️ <b>Escalated to L{complaint.level}</b>\n"
+            await _safe_edit(query, f"⬆️ <b>Sent to the next officer</b>\n"
                                     f"{_details_text(db, complaint)}")
         else:
             await query.answer()
@@ -235,12 +238,15 @@ async def officer_command(update, context) -> None:
     try:
         officer = officer_for_chat(db, update.effective_chat.id)
         if officer:
+            rank = f" — {officer.designation}" if officer.designation else ""
             await update.message.reply_text(
-                f"👤 Linked as <b>{officer.full_name}</b> (Level {officer.level}).",
+                f"👤 Registered as <b>{officer.full_name}</b>{rank}",
                 parse_mode="HTML")
         else:
             await update.message.reply_text(
-                "Send your invitation code like this: <code>/officer GRV-1A2B3C4D</code>",
+                "Officer onboarding works through an invitation link from the "
+                "district office. Open that link to register - a plain /start "
+                "does not create an officer account.",
                 parse_mode="HTML")
     finally:
         db.close()
@@ -250,9 +256,12 @@ def register_platform_handlers(application) -> None:
     """Attach the platform handlers without touching the citizen conversation."""
     from telegram.ext import CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
+    from . import onboarding
+
     application.add_handler(CommandHandler("officer", officer_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
                                           officer_code_message), group=1)
     application.add_handler(CallbackQueryHandler(officer_callback, pattern=r"^c:"))
+    onboarding.register_handlers(application)
 
 

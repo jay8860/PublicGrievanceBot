@@ -26,6 +26,8 @@ DEPARTMENTS = [
      "Water shortages, pipeline leakage and contaminated water."),
     ("ELECTRICITY", "Electricity Department",
      "Power interruptions, transformers and street electrical infrastructure."),
+    ("SBM", "Swachh Bharat Mission (Gramin)",
+     "Rural sanitation: garbage segregation, toilets/ODF and village drainage in Gram Panchayats."),
 ]
 
 # department code -> [(category name, ai label used by the vision model)]
@@ -61,6 +63,12 @@ CATEGORIES = {
         ("Damaged Transformer", "Transformer Damage"),
         ("Damaged Electrical Infrastructure", "Electrical Damage"),
         ("Street Electrical Issue", "Street Electricity"),
+    ],
+    "SBM": [
+        ("Rural Garbage Segregation", "Rural Garbage"),
+        ("Toilet / ODF Issue", "Toilet ODF"),
+        ("Rural Sanitation", "Rural Sanitation"),
+        ("Rural Drainage", "Rural Drainage"),
     ],
 }
 
@@ -124,7 +132,10 @@ def ensure_bootstrap_admin(db: Session, department_map: dict | None = None) -> N
 
 def ensure_seed(db: Session) -> dict:
     """Run every idempotent seeding step and commit."""
+    from .designations import ensure_designations
+
     depts = ensure_departments(db)
+    ensure_designations(db, depts)
     ensure_rules(db)
     ensure_bootstrap_admin(db, depts)
     db.commit()

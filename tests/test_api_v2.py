@@ -23,13 +23,13 @@ def test_v2_requires_authentication(db):
         assert client.get("/api/v2/complaints").status_code == 401
 
 
-def test_five_departments_are_seeded_and_listed(db):
+def test_departments_are_seeded_and_listed(db):
     ensure_seed(db)
     with _client() as client:
         resp = client.get("/api/v2/departments", headers=_admin_headers())
         assert resp.status_code == 200
         codes = {d["code"] for d in resp.json()}
-        assert codes == {"MUNICIPAL", "REVENUE", "PWD", "PHE", "ELECTRICITY"}
+        assert codes == {"MUNICIPAL", "REVENUE", "PWD", "PHE", "ELECTRICITY", "SBM"}
 
 
 def test_officer_crud_and_invitation(db):
@@ -82,7 +82,7 @@ def test_escalation_rule_upsert_and_escalation_centre(db):
 
         overview = client.get("/api/v2/analytics/overview", headers=headers)
         assert overview.status_code == 200
-        assert len(overview.json()["departments"]) == 5
+        assert len(overview.json()["departments"]) == 6
 
 
 def test_report_export_csv_and_xlsx(db):

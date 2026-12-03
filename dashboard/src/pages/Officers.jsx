@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, KeyRound, Pencil, Plus, RefreshCcw, ShieldOff, UserCheck, UserX } from 'lucide-react';
+import { Copy, KeyRound, Link2, Pencil, Plus, RefreshCcw, ShieldOff, UserCheck, UserX } from 'lucide-react';
 import DataTable from '../components/DataTable';
 import { Button, Field, Input, SearchInput, Select } from '../components/controls';
 import { ConfirmDialog, Modal } from '../components/overlays';
@@ -7,7 +7,7 @@ import { Card, CardHeader, LevelBadge, TelegramBadge } from '../components/ui';
 import { ErrorState, InlineAlert, LoadingBlock } from '../components/feedback';
 import { useToast } from '../components/Toast';
 import { useFetch } from '../hooks/useFetch';
-import { DepartmentApi, OfficerApi, apiErrorMessage } from '../services/apiV2';
+import { DepartmentApi, DesignationApi, LinkApi, OfficerApi, apiErrorMessage } from '../services/apiV2';
 
 const LEVELS = [1, 2, 3, 4];
 const SCOPES = ['district', 'block', 'ward', 'village'];
@@ -21,6 +21,16 @@ const EMPTY_FORM = {
 function OfficerForm({ open, initial, departments, peers, busy, onClose, onSave }) {
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState('');
+  const [posts, setPosts] = useState([]);
+
+  useEffect(() => {
+    if (!open || !form.department_id) { setPosts([]); return undefined; }
+    let cancelled = false;
+    DesignationApi.list(form.department_id)
+      .then((rows) => { if (!cancelled) setPosts((rows || []).filter((row) => row.active)); })
+      .catch(() => { if (!cancelled) setPosts([]); });
+    return () => { cancelled = true; };
+  }, [open, form.department_id]);
 
   useEffect(() => {
     if (!open) return;
@@ -39,6 +49,7 @@ function OfficerForm({ open, initial, departments, peers, busy, onClose, onSave 
   const set = (patch) => setForm((current) => ({ ...current, ...patch }));
   const sameDepartment = peers.filter((officer) =>
     !form.department_id || officer.department_id === form.department_id);
+  const postLevel = posts.find((post) => post.name === form.designation)?.level;
 
   const submit = () => {
     if (form.full_name.trim().length < 2) { setError('Full name is required'); return; }
@@ -66,17 +77,29 @@ function OfficerForm({ open, initial, departments, peers, busy, onClose, onSave 
             <Input value={form.full_name} onChange={(e) => set({ full_name: e.target.value })}
               placeholder="e.g. Rakesh Verma" />
           </Field>
-          <Field label="Designation">
-            <Input value={form.designation} onChange={(e) => set({ designation: e.target.value })}
-              placeholder="e.g. Junior Engineer" />
-          </Field>
           <Field label="Department" required>
             <Select value={form.department_id}
-              onChange={(e) => set({ department_id: e.target.value, reports_to_id: '' })}>
+              onChange={(e) => set({ department_id: e.target.value, designation: '', reports_to_id: '' })}>
               <option value="">Select department…</option>
               {departments.map((dept) => (
                 <option key={dept.id} value={dept.id}>{dept.name}</option>
               ))}
+            </Select>
+          </Field>
+          <Field label="Designation"
+            hint={postLevel ? `Maps to L${postLevel} (internal only)` : 'Pick the post; the level follows it.'}>
+            <Select value={form.designation}
+              onChange={(e) => {
+                const post = posts.find((item) => item.name === e.target.value);
+                set({ designation: e.target.value, level: post ? post.level : form.level });
+              }}>
+              <option value="">Select a post…</option>
+              {posts.map((post) => (
+                <option key={post.id} value={post.name}>{post.name}</option>
+              ))}
+              {form.designation && !posts.some((post) => post.name === form.designation) && (
+                <option value={form.designation}>{form.designation} (custom)</option>
+              )}
             </Select>
           </Field>
           <Field label="Officer level" required hint="L1 handles complaints; L2–L4 receive escalations.">
@@ -148,6 +171,151 @@ function telegramStatus(officer) {
   return 'none';
 }
 
+function InviteLinkModal({ open, departments, onClose }) {
+  const toast = useToast();
+  const links = useFetch(() => LinkApi.list(), [open]);
+  const [form, setForm] = useState({ department_id: '', label: '', ttl_hours: 72, max_uses: 10 });
+  const [created, setCreated] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const create = async () => {
+    setBusy(true);
+    try {
+      const data = await LinkApi.create({
+        department_id: form.department_id || null,
+        label: form.label,
+        ttl_hours: Number(form.ttl_hours),
+        max_uses: Number(form.max_uses),
+      });
+      setCreated(data);
+      links.reload();
+      toast.push('Invitation link created', 'success');
+    } catch (err) {
+      toast.push(apiErrorMessage(err), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async (id) => {
+    try {
+      await LinkApi.revoke(id);
+      links.reload();
+      toast.push('Link revoked', 'success');
+    } catch (err) {
+      toast.push(apiErrorMessage(err), 'error');
+    }
+  };
+
+  const copy = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.push('Copied', 'success');
+    } catch {
+      toast.push('Could not copy', 'error');
+    }
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} width="max-w-2xl"
+      title="Officer invitation links"
+      subtitle="Officers can only register through a link; a bare /start creates nothing."
+      footer={<Button variant="secondary" onClick={onClose}>Close</Button>}>
+      <div className="space-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Field label="Department" hint="Leave empty for a district-wide link.">
+            <Select value={form.department_id}
+              onChange={(e) => setForm({ ...form, department_id: e.target.value })}>
+              <option value="">Any department</option>
+              {departments.map((dept) => (
+                <option key={dept.id} value={dept.id}>{dept.name}</option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Label" hint="e.g. PWD onboarding, November">
+            <Input value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} />
+          </Field>
+          <Field label="How many officers can use it">
+            <Input type="number" min="1" max="500" value={form.max_uses}
+              onChange={(e) => setForm({ ...form, max_uses: e.target.value })} />
+          </Field>
+          <Field label="Valid for">
+            <Select value={form.ttl_hours}
+              onChange={(e) => setForm({ ...form, ttl_hours: e.target.value })}>
+              <option value={24}>24 hours</option>
+              <option value={72}>3 days</option>
+              <option value={168}>7 days</option>
+              <option value={720}>30 days</option>
+            </Select>
+          </Field>
+        </div>
+
+        <Button loading={busy} onClick={create}><Link2 size={13} /> Create link</Button>
+
+        {created && (
+          <div className="rounded-lg border border-blue-200 bg-blue-50 p-3">
+            {created.url ? (
+              <>
+                <p className="text-[11px] text-slate-600">Send this link to the officer</p>
+                <p className="mt-1 break-all font-mono text-[12px] text-slate-900">{created.url}</p>
+                <Button size="sm" variant="secondary" className="mt-2"
+                  onClick={() => copy(created.url)}>
+                  <Copy size={12} /> Copy link
+                </Button>
+              </>
+            ) : (
+              <p className="text-[11px] text-slate-700">
+                Set <code>TELEGRAM_BOT_USERNAME</code> to get a clickable t.me link. Token:{' '}
+                <code className="font-mono">{created.token}</code>
+              </p>
+            )}
+            <p className="mt-2 text-[11px] text-slate-500">
+              {created.department} · {created.remaining} of {created.max_uses} uses left · expires{' '}
+              {new Date(created.expires_at).toLocaleString('en-IN')}
+            </p>
+          </div>
+        )}
+
+        <div>
+          <p className="mb-2 text-xs font-semibold text-slate-700">Links</p>
+          <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+            {(links.data?.items || []).length === 0 && (
+              <li className="px-3 py-4 text-center text-[11px] text-slate-500">No links yet</li>
+            )}
+            {(links.data?.items || []).map((link) => (
+              <li key={link.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                <div className="min-w-0">
+                  <p className="truncate text-[12px] font-medium text-slate-800">
+                    {link.label || link.department}
+                  </p>
+                  <p className="text-[10px] text-slate-500">
+                    {link.department} · {link.remaining}/{link.max_uses} left
+                    {link.revoked ? ' · revoked' : link.expired ? ' · expired' : ''}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button title="Copy link" onClick={() => copy(link.url || link.token)}
+                    className="rounded p-1.5 text-slate-500 hover:bg-slate-100">
+                    <Copy size={13} />
+                  </button>
+                  {!link.revoked && (
+                    <button title="Revoke link" onClick={() => revoke(link.id)}
+                      className="rounded p-1.5 text-red-600 hover:bg-red-50">
+                      <ShieldOff size={13} />
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+
 export default function Officers({ onNavigate }) {
   const toast = useToast();
   const [tab, setTab] = useState('table');
@@ -159,6 +327,7 @@ export default function Officers({ onNavigate }) {
   const [editing, setEditing] = useState(null);
   const [busy, setBusy] = useState('');
   const [inviteFor, setInviteFor] = useState(null);
+  const [linksOpen, setLinksOpen] = useState(false);
   const [invitation, setInvitation] = useState(null);
   const [inviteTtl, setInviteTtl] = useState(48);
   const [pendingInvites, setPendingInvites] = useState([]);
@@ -258,6 +427,9 @@ export default function Officers({ onNavigate }) {
               <Button size="sm" variant="secondary" onClick={officers.reload}>
                 <RefreshCcw size={13} />
               </Button>
+              <Button size="sm" variant="secondary" onClick={() => setLinksOpen(true)}>
+                <Link2 size={13} /> Invite link
+              </Button>
               <Button size="sm" onClick={() => { setEditing(null); setFormOpen(true); }}>
                 <Plus size={13} /> Add officer
               </Button>
@@ -331,14 +503,41 @@ export default function Officers({ onNavigate }) {
               { key: 'open_complaints', label: 'Pending', align: 'right', sortable: true },
               { key: 'active', label: 'Status',
                 render: (row) => (
-                  <span className={row.active ? 'text-[11px] font-semibold text-emerald-700'
-                    : 'text-[11px] font-semibold text-red-600'}>
-                    {row.active ? 'Active' : 'Inactive'}
-                  </span>
+                  row.registration_status === 'pending' ? (
+                    <span className="text-[11px] font-semibold text-amber-700">
+                      Pending approval
+                    </span>
+                  ) : (
+                    <span className={row.active ? 'text-[11px] font-semibold text-emerald-700'
+                      : 'text-[11px] font-semibold text-red-600'}>
+                      {row.active ? 'Active' : 'Inactive'}
+                    </span>
+                  )
                 ) },
               { key: 'actions', label: 'Actions', align: 'right',
                 render: (row) => (
                   <div className="flex justify-end gap-1.5">
+                    {row.registration_status === 'pending' && (
+                      <>
+                        <button title="Approve registration"
+                          onClick={() => act('approve', () => OfficerApi.approve(row.id),
+                            'Officer approved')}
+                          className="p-1.5 rounded text-emerald-600 hover:bg-emerald-50">
+                          <UserCheck size={13} />
+                        </button>
+                        <button title="Reject registration"
+                          onClick={() => setConfirm({
+                            title: 'Reject this registration?',
+                            message: `${row.full_name} stays inactive and gets no assignments.`,
+                            label: 'Reject', tone: 'danger',
+                            action: () => act('reject', () => OfficerApi.reject(row.id),
+                              'Registration rejected'),
+                          })}
+                          className="p-1.5 rounded text-red-600 hover:bg-red-50">
+                          <UserX size={13} />
+                        </button>
+                      </>
+                    )}
                     <button title="Edit" onClick={() => { setEditing(row); setFormOpen(true); }}
                       className="p-1.5 rounded text-slate-500 hover:bg-slate-100">
                       <Pencil size={13} />
@@ -500,6 +699,9 @@ export default function Officers({ onNavigate }) {
 
         </div>
       </Modal>
+
+      <InviteLinkModal open={linksOpen} departments={departments.data || []}
+        onClose={() => setLinksOpen(false)} />
 
       <ConfirmDialog open={Boolean(confirm)} title={confirm?.title} message={confirm?.message}
         confirmLabel={confirm?.label} tone={confirm?.tone} loading={Boolean(busy)}
