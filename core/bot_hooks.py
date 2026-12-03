@@ -28,7 +28,8 @@ def officer_for_chat(db, chat_id):
 
 def record_complaint(*, citizen_chat_id, analysis: dict, lat, lon, accuracy,
                      geo_info: dict, photo_file_id: str, block: str = "",
-                     ward: str = "", village: str = "") -> dict:
+                     ward: str = "", village: str = "",
+                     needs_review: bool = False) -> dict:
     """Mirror a citizen report into the platform DB and route it.
 
     Returns {'ticket': ref|None, 'assigned': bool, 'note': str}. Never raises:
@@ -51,10 +52,13 @@ def record_complaint(*, citizen_chat_id, analysis: dict, lat, lon, accuracy,
             ward=ward, village=village, block=block,
             photo_file_id=photo_file_id,
             ai_raw=analysis, ai_confidence=float(analysis.get("confidence") or 0) or 0.0,
+            needs_review=bool(needs_review),
         )
         assigned = complaint.assigned_officer_id is not None
+        queued = complaint.status == "NEEDS_REVIEW"
         return {"ticket": complaint.ticket_ref, "assigned": assigned,
-                "note": "" if assigned else "Queued for administrative review."}
+                "note": "" if assigned else ("Sent to administrative review." if queued
+                                             else "Queued for administrative review.")}
     except Exception as exc:
         logger.error("Platform DB mirror failed: %s", exc)
         return {"ticket": None, "assigned": False, "note": ""}

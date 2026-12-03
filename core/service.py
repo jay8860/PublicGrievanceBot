@@ -90,7 +90,8 @@ def create_complaint(db: Session, *, citizen_chat_id, description: str = "",
                      accuracy_m: Optional[float] = None, pincode: str = "",
                      area: str = "", ward: str = "", village: str = "", block: str = "",
                      photo_file_id: str = "", photo_bytes: Optional[bytes] = None,
-                     ai_raw: Optional[dict] = None, ai_confidence: float = 0.0) -> Complaint:
+                     ai_raw: Optional[dict] = None, ai_confidence: float = 0.0,
+                     needs_review: bool = False) -> Complaint:
     """Create + route one complaint (never discards; duplicates are grouped)."""
     category = resolve_category(db, category_label)
     department_id = category.department_id if category else None
@@ -142,6 +143,16 @@ def create_complaint(db: Session, *, citizen_chat_id, description: str = "",
                detail={"ticket": complaint.ticket_ref, "category": category_label,
                        "grouped": bool(group_id)})
     db.commit()
+
+    if needs_review:
+        # The photo check was unsure (blur, night shot, soft "no"): keep the
+        # report and the guessed category, but let an administrator decide
+        # instead of pushing a guess at an officer.
+        complaint.status = "NEEDS_REVIEW"
+        escalation.add_history(db, complaint, "needs_review",
+                               note="Automatic photo triage was unsure")
+        db.commit()
+        return complaint
 
     if complaint.category_id is None:
         complaint.status = "NEEDS_REVIEW"

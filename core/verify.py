@@ -11,6 +11,8 @@ confirmation is what finally closes the complaint.
 import logging
 from typing import Optional
 
+from config import get_env
+
 from . import ai
 
 logger = logging.getLogger(__name__)
@@ -18,6 +20,9 @@ logger = logging.getLogger(__name__)
 VERDICT_VERIFIED = "verified"
 VERDICT_REVIEW = "requires_review"
 VERDICT_FAILED = "failed"
+
+#: Confidence the model must reach before a fix may auto-approve.
+MIN_CONFIDENCE = float(get_env("VERIFY_MIN_CONFIDENCE", "0.7"))
 
 PROMPT = """You are auditing a municipal grievance resolution.
 You receive two photos: IMAGE 1 = the original complaint, IMAGE 2 = the officer's
@@ -64,9 +69,15 @@ def verify_resolution(original_bytes: bytes, after_bytes: bytes,
 
         confidence = float(data.get("confidence") or 0.0)
         same_location = str(data.get("same_location", "unsure")).strip().lower()
+        issue_addressed = data.get("issue_addressed")
 
-        # Deterministic guard rails on top of the model's own verdict.
-        if verdict == VERDICT_VERIFIED and (same_location != "yes" or confidence < 0.7):
+        # Deterministic guard rails on top of the model's own verdict. All three
+        # must agree - a model that says "verified" while also saying the issue
+        # is still visible must not close a complaint.
+        if verdict == VERDICT_VERIFIED and (
+                same_location != "yes"
+                or issue_addressed is not True
+                or confidence < MIN_CONFIDENCE):
             verdict = VERDICT_REVIEW
 
         result.update({

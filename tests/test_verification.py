@@ -135,3 +135,53 @@ def test_citizen_confirmation_closes_auto_approved_complaint(db, monkeypatch):
 
     assert complaint.status == "CLOSED"
     assert complaint.closed_at is not None
+
+
+# ------------------------------------------------------- verdict guard rails
+def _stub_model(monkeypatch, **payload):
+    """Make the verifier parse a canned model reply (no network, no PIL)."""
+    import json
+
+    from core import verify
+
+    monkeypatch.setattr(verify.ai, "chat", lambda *args, **kwargs: json.dumps(payload))
+    monkeypatch.setattr(verify.ai, "vision_prompt",
+                        lambda prompt, images: [{"role": "user", "content": prompt}])
+    return verify
+
+
+def test_parser_accepts_a_clean_verified_verdict(monkeypatch):
+    verify = _stub_model(monkeypatch, verdict="verified", same_location="yes",
+                         issue_addressed=True, confidence=0.93, evidence="patched")
+
+    assert verify.verify_resolution(b"before", b"after")["verdict"] == "verified"
+
+
+def test_parser_never_verifies_when_the_issue_is_still_visible(monkeypatch):
+    """A model that contradicts itself must not auto-close the complaint."""
+    verify = _stub_model(monkeypatch, verdict="verified", same_location="yes",
+                         issue_addressed=False, confidence=0.95,
+                         evidence="the garbage pile is still there")
+
+    assert verify.verify_resolution(b"before", b"after")["verdict"] == "requires_review"
+
+
+def test_parser_downgrades_low_confidence(monkeypatch):
+    verify = _stub_model(monkeypatch, verdict="verified", same_location="yes",
+                         issue_addressed=True, confidence=0.55, evidence="maybe")
+
+    assert verify.verify_resolution(b"before", b"after")["verdict"] == "requires_review"
+
+
+def test_parser_downgrades_a_different_location(monkeypatch):
+    verify = _stub_model(monkeypatch, verdict="verified", same_location="no",
+                         issue_addressed=True, confidence=0.9, evidence="different street")
+
+    assert verify.verify_resolution(b"before", b"after")["verdict"] == "requires_review"
+
+
+def test_parser_keeps_a_failed_verdict(monkeypatch):
+    verify = _stub_model(monkeypatch, verdict="failed", same_location="yes",
+                         issue_addressed=False, confidence=0.8, evidence="still broken")
+
+    assert verify.verify_resolution(b"before", b"after")["verdict"] == "failed"

@@ -141,6 +141,36 @@ category, notifications for that category go to `DEFAULT_OFFICER_CHAT_ID`
 (if set) or are skipped (the ticket is still logged and visible on the
 dashboard either way).
 
+## Photo triage: how strict the bot is
+
+The vision model only *describes* the photo; the decision is made in code
+(`core/triage.py`), so behaviour is predictable and tunable.
+
+- **Accepted:** anything that plausibly shows a problem in a public space — night
+  shots, rain, glare, motion blur, low resolution, close-ups, wide shots, people
+  or vehicles in the frame, several problems in one photo. The most serious
+  problem is the one recorded.
+- **Refused (only these):** selfies, documents/paper, screenshots or photos of a
+  screen, memes/illustrations, private indoor scenes, unreadable frames. The
+  message always explains why and invites an immediate retry.
+- **Unsure → reviewed, not dropped:** a soft "no" from the model (blurry,
+  "unclear", low confidence) is still registered and lands in the admin queue as
+  `NEEDS_REVIEW`, instead of ending the conversation.
+- **Model down → still a ticket:** with `TRIAGE_FALLBACK_ON_ERROR=true` the
+  report is recorded as `Other` for a human to read.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `TRIAGE_STRICT_MODE` | `false` | `true` restores the old gate: any `is_valid:false` ends the flow |
+| `TRIAGE_FALLBACK_ON_ERROR` | `true` | `false` refuses photos when the model is unreachable |
+| `MAX_GPS_ACCURACY_M` | `100` | worse GPS fixes are retried (was a hard 25 m loop) |
+| `VERIFY_MIN_CONFIDENCE` | `0.7` | confidence needed before a resolution auto-approves |
+
+The resolution check is deliberately *stricter* than before: `verified` now
+needs the same location **and** "issue addressed" **and** the confidence floor —
+a model that says "verified" while also saying the issue is still visible gets
+downgraded to human review.
+
 ## Deploying
 
 `Dockerfile`/`Procfile`/`start.sh`/`build.sh` are set up for Railway-style

@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timedelta
 
 from config import get_env
-from core import bot_hooks
+from core import bot_hooks, triage
 
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ConversationHandler
@@ -38,6 +38,10 @@ ENABLE_OFFICER_NOTIFICATIONS = get_env("ENABLE_OFFICER_NOTIFICATIONS", "true").l
 
 # --- TRIAGE CONFIG ---
 MAX_REPORTS_PER_HOUR = 100 
+
+# A GPS fix worse than this is retried; anything better is accepted as-is.
+# (25 m is unrealistic in a village lane, indoors or under cloud.)
+MAX_GPS_ACCURACY_M = float(get_env("MAX_GPS_ACCURACY_M", "100"))
 RATE_LIMIT_STORE = {} 
 DUPLICATE_HASHES = set() 
 
@@ -209,58 +213,17 @@ def _call_openrouter(messages, model=None, max_tokens=800, temperature=0.2) -> s
 
 def _analyze_image_sync(image_bytes):
     """Blocking triage call: photo -> OpenRouter vision model -> parsed JSON."""
-    # PROMPT: acts as the "Bouncer"
-
-    prompt = """
-        Analyze this image strictly for a Public Grievance System.
-        
-        Phase 1: FORENSIC & RELEVANCE CHECK (The Bouncer)
-        
-        1. ANTI-SPOOFING CHECK (Digital Screen Detection):
-           - Look closely for **Moiré patterns** (wavy interference lines typical when photographing screens).
-           - Look for **visible pixel grids** or RGB sub-pixels.
-           - Look for **Screen Bezels**, monitor frames, or laptop edges bordering the image.
-           - IF ANY OF ABOVE FOUND -> REJECT immediately. Reason: "Photo of a digital screen detected."
-
-        2. CONTENT RELEVANCE CHECK:
-           - Is this a REAL LIFE photo of a public infrastructure issue (pothole, garbage, broken light, water leak)?
-           - REJECT IF: Selfie, meme, screenshot, text document, blurry/unclear, indoor residential, or unrelated object.
-        
-        - Return "is_valid": false if rejected by either check.
-
-        Phase 2: ANALYSIS (If Valid)
-        - Identify Category: ['Sanitation', 'Drainage', 'Water Supply', 'Road Infra', 'Lighting', 'Fire', 'Other']
-        - Map strictly:
-          * Garbage/Trash -> Sanitation
-          * Pothole/Broken Road -> Road Infra
-          * Water Leak/Pipe Burst -> Water Supply
-          * Street Light -> Lighting
-          * Clogged Drain -> Drainage
-          * Fire Hazards -> Fire
-          * Else -> Other
-        - Severity: [High, Medium, Low]
-        - Description: 1 sentence summary.
-
-        OUTPUT FORMAT: JSON ONLY
-        {
-            "is_valid": boolean,
-            "rejection_reason": "string (only if false, strictly polite)",
-            "category": "string",
-            "severity": "string",
-            "description": "string"
-        }
-        """
-
     text = _call_openrouter([
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": prompt},
+                {"type": "text", "text": triage.PROMPT},
                 {"type": "image_url", "image_url": {"url": _image_to_data_url(image_bytes)}},
             ],
         }
-    ])
+    ], temperature=0.0)
     return _extract_json(text)
+
 
 
 async def analyze_image_with_bouncer(image_bytes):
@@ -297,31 +260,32 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
             await status_msg.edit_text("⚠️ <b>Duplicate Detected.</b>\nWe have already processed this exact photo.", parse_mode='HTML')
             return ConversationHandler.END
         
-        # 3. Analyze with "Bouncer"
+        # 3. Triage: the model describes the photo, core.triage decides.
+        #    A missing or unsure verdict is no longer a dead end - it becomes a
+        #    report an officer reviews, instead of the citizen losing it.
         analysis = await analyze_image_with_bouncer(photo_bytes)
-        
-        if not analysis:
-            await status_msg.edit_text("❌ Technical Error analyzing image. Please try again.")
-            return ConversationHandler.END
+        decision = triage.classify(analysis)
 
-        # Check 3: AI Relevance
-        if not analysis.get("is_valid", False):
-            reason = analysis.get("rejection_reason", "Image does not appear to be a public grievance.")
-            await status_msg.edit_text(f"❌ <b>Image Rejected</b>\n\n{reason}\n\n<i>Please upload a clear photo of a public infrastructure issue.</i>", parse_mode='HTML')
+        if not decision["accepted"]:
+            await status_msg.edit_text(triage.rejection_message(decision), parse_mode='HTML')
             return ConversationHandler.END
 
         # If Valid -> Mark hash as processed
         DUPLICATE_HASHES.add(img_hash)
-        context.user_data['analysis'] = analysis # Store JSON
+        context.user_data['analysis'] = decision # Store the normalised decision
 
         # 4. Ask for Location
         location_keyboard = [[KeyboardButton(text="📍 Share Current Location", request_location=True)]]
         reply_markup = ReplyKeyboardMarkup(location_keyboard, one_time_keyboard=True, resize_keyboard=True)
-        
+
+        review_note = ("\n\n🔎 <i>The automatic check was not fully sure, so an officer "
+                       "will also review this report.</i>" if decision["needs_review"] else "")
+
         await status_msg.edit_text(
-            f"✅ <b>Issue Verified: {analysis['category']}</b>\n\n"
-            f"📝 {analysis['description']}\n\n"
-            "📍 <b>Step 2:</b> Please share your **Location** to finalize.",
+            f"✅ <b>Report accepted: {decision['category']}</b>\n\n"
+            f"📝 {decision['description']}\n\n"
+            "📍 <b>Step 2:</b> Please share your <b>Location</b> to finalize."
+            + review_note,
             parse_mode='HTML'
         )
         await update.message.reply_text("Click below to share location 👇", reply_markup=reply_markup)
@@ -340,10 +304,14 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     lon = user_location.longitude
     accuracy = user_location.horizontal_accuracy
     
-    # Accuracy Check
-    if accuracy is not None and accuracy > 25:
+    # Accuracy Check: only block on genuinely unusable fixes. A 25-100 m fix is
+    # normal indoors, in a village lane or under cloud cover - blocking it left
+    # citizens stuck in a loop that they could not get out of.
+    if accuracy is not None and accuracy > MAX_GPS_ACCURACY_M:
         await update.message.reply_text(
-            f"⚠️ <b>Low GPS Accuracy detected ({accuracy:.1f}m).</b>\nWait for GPS to lock and <b>Share Location again</b>.",
+            f"⚠️ <b>Location is not precise enough ({accuracy:.0f} m).</b>\n"
+            "Step into the open or near a window, wait a few seconds for the GPS "
+            "to lock, then <b>share the location again</b>.",
             parse_mode='HTML'
         )
         return LOCATION
@@ -400,6 +368,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         citizen_chat_id=update.effective_chat.id,
         analysis=analysis, lat=lat, lon=lon, accuracy=accuracy,
         geo_info=geo_info, photo_file_id=photo_file_id,
+        needs_review=bool(analysis.get("needs_review")),
     )
 
     # --- NOTIFY OFFICER ---
