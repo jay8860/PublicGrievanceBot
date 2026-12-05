@@ -718,6 +718,25 @@ export default function Officers({ onNavigate }) {
                         : 'p-1.5 rounded text-emerald-600 hover:bg-emerald-50'}>
                       {row.active ? <UserX size={13} /> : <UserCheck size={13} />}
                     </button>
+                    <button title="Delete officer"
+                      onClick={() => setConfirm({
+                        title: 'Delete this officer?',
+                        message: `${row.full_name}${row.designation ? ` (${row.designation})` : ''} `
+                          + 'will be removed permanently and disconnected from Telegram. '
+                          + 'Their open tickets move to another officer of the same department, '
+                          + 'or to review if there is none. Closed tickets keep their history.',
+                        label: 'Delete', tone: 'danger',
+                        action: () => act('delete', async () => {
+                          const result = await OfficerApi.remove(row.id);
+                          if (result?.reassigned || result?.needs_review) {
+                            toast.push(`${result.reassigned} ticket(s) reassigned, `
+                              + `${result.needs_review} sent to review`, 'success');
+                          }
+                        }, 'Officer deleted'),
+                      })}
+                      className="p-1.5 rounded text-red-600 hover:bg-red-50">
+                      <Trash2 size={13} />
+                    </button>
                   </div>
                 ) },
             ]}

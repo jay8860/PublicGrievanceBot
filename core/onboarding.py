@@ -1,7 +1,12 @@
 """Officer self-onboarding over Telegram (invitation-link only).
 
 Flow:  /start inv_<token>  ->  language  ->  [department]  ->  designation
-       ->  full name  ->  area  ->  done
+       ->  share GPS location  ->  done
+
+* The name is taken from the officer's Telegram profile - nothing is typed.
+* The area comes from the shared GPS point, reverse-geocoded with the same
+  ``core.geo.reverse_geocode`` a citizen complaint uses, so officer areas and
+  complaint areas match by construction.
 
 * No generic ``/start`` path: without a valid link nothing here runs.
 * Department comes from the link when the link is department-scoped, otherwise
@@ -16,10 +21,11 @@ citizen photo/location conversation already owns those states, and a second
 conversation on the same command is the classic source of "bot stopped replying"
 bugs.
 """
+import asyncio
 import logging
 from datetime import datetime
 
-from . import designations, invites
+from . import designations, geo, invites
 from .audit import log_action
 from .db import SessionLocal
 from .escalation import TELEGRAM_MAX_LEVEL
@@ -50,11 +56,12 @@ TEXTS = {
         "language": "<b>Welcome.</b>\nPlease choose your language.",
         "department": "Select your department.",
         "designation": "Select your designation.",
-        "name": "Send your full name.",
-        "area": ("Which ward, block or village do you look after?\n"
-                 "Send the name, or tap the button below."),
+        "area": ("Please share your current location so tickets from your area reach you.\n"
+                 "Tap <b>📍 Share my location</b> below."),
+        "location_button": "📍 Share my location",
+        "location_only": ("Please tap the <b>📍 Share my location</b> button below "
+                          "(use the Telegram app on your phone)."),
         "area_button": "Entire district",
-        "name_invalid": "Please send your full name (at least 3 letters).",
         "pick_from_list": "Please use the buttons above.",
         "already": "This Telegram account is already linked to an officer.",
         "pending": ("Your registration is already received and is waiting for "
@@ -92,11 +99,12 @@ TEXTS = {
         "language": "<b>स्वागत है।</b>\nकृपया अपनी भाषा चुनें।",
         "department": "अपना विभाग चुनें।",
         "designation": "अपना पद चुनें।",
-        "name": "अपना पूरा नाम भेजें।",
-        "area": ("आप किस वार्ड, ब्लॉक या गाँव का काम देखते हैं?\n"
-                 "नाम भेजें या नीचे बटन दबाएँ।"),
+        "area": ("कृपया अपना वर्तमान लोकेशन भेजें ताकि आपके क्षेत्र की शिकायतें आप तक पहुँचें।\n"
+                 "नीचे <b>📍 मेरा लोकेशन भेजें</b> दबाएँ।"),
+        "location_button": "📍 मेरा लोकेशन भेजें",
+        "location_only": ("कृपया नीचे दिया <b>📍 मेरा लोकेशन भेजें</b> बटन दबाएँ "
+                          "(फ़ोन के टेलीग्राम ऐप से)।"),
         "area_button": "पूरा ज़िला",
-        "name_invalid": "कृपया अपना पूरा नाम भेजें (कम से कम 3 अक्षर)।",
         "pick_from_list": "कृपया ऊपर दिए बटनों का उपयोग करें।",
         "already": "यह टेलीग्राम खाता पहले से किसी अधिकारी से जुड़ा है।",
         "pending": ("आपका पंजीकरण प्राप्त हो चुका है और प्रशासक की स्वीकृति की "
@@ -216,18 +224,42 @@ def _next_step(db, state_dict, context, chat_id, language):
                      options=options, prefix="des")
     if step == "area":
         return _send(db, None, language, "area", context, chat_id,
-                     options=[(text(language, "area_button"), "district")], prefix="area")
-    if step == "name":
-        return _send(db, None, language, "name", context, chat_id)
+                     reply_markup=location_keyboard(language))
     return None
 
 
+def location_keyboard(language):
+    """Reply keyboard with Telegram's built-in "send my GPS location" button."""
+    from telegram import KeyboardButton, ReplyKeyboardMarkup
+
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(text(language, "location_button"), request_location=True)]],
+        resize_keyboard=True, one_time_keyboard=True)
+
+
+def _remove_keyboard():
+    from telegram import ReplyKeyboardRemove
+
+    return ReplyKeyboardRemove()
+
+
+def telegram_name(user) -> str:
+    """Officer name straight from the Telegram profile (first + last name)."""
+    if user is None:
+        return "Officer"
+    name = " ".join(f"{getattr(user, 'first_name', '') or ''} "
+                    f"{getattr(user, 'last_name', '') or ''}".split())
+    if not name:
+        name = (getattr(user, "username", "") or "").strip()
+    return (name or "Officer")[:120]
+
+
 async def _send(db, message, language, key, context, chat_id, options=None, prefix="",
-                **kwargs):
-    """Send one onboarding prompt (optionally with buttons)."""
+                reply_markup=None, **kwargs):
+    """Send one onboarding prompt (inline buttons, or a given reply keyboard)."""
     from telegram import InlineKeyboardMarkup
 
-    markup = InlineKeyboardMarkup(_keyboard(options, prefix)) if options else None
+    markup = InlineKeyboardMarkup(_keyboard(options, prefix)) if options else reply_markup
     body = text(language, key, **kwargs)
     if message is not None:
         await message.reply_text(body, parse_mode="HTML", reply_markup=markup)
@@ -284,7 +316,8 @@ def _finish(db, context, chat_id) -> tuple[str, bool]:
                entity="officer", entity_id=officer.id,
                detail={"designation": designation.name, "level": designation.level,
                        "department_id": department.id, "pending": pending,
-                       "link_id": link.id if link else None})
+                       "link_id": link.id if link else None,
+                       "lat": data.get("lat"), "lon": data.get("lon")})
     db.commit()
 
     language = data.get("language", "en")
@@ -331,8 +364,10 @@ async def begin(update, context, payload: str) -> bool:
             "step": "language",
             "language": "",
             "designation_id": "",
-            "name": "",
+            "name": telegram_name(getattr(update, "effective_user", None)),
             "area": "",
+            "lat": None,
+            "lon": None,
             "area_type": "",
         }
         await _next_step(db, state(context), context, chat_id, "en")
@@ -386,15 +421,7 @@ async def handle_callback(update, context) -> None:
                 await query.answer(text(language, "pick_from_list"), show_alert=True)
                 return
             data["designation_id"] = row.id
-            data["step"] = "name"
-        elif action == "area":
-            await query.answer()
-            data["area"] = ""
-            data["area_type"] = "district"
-            body, _pending = _finish(db, context, chat_id)
-            _clear(context)
-            await query.message.reply_text(body, parse_mode="HTML")
-            return
+            data["step"] = "area"
         else:
             await query.answer()
             return
@@ -418,45 +445,62 @@ async def handle_callback(update, context) -> None:
 
 
 async def handle_text(update, context) -> bool:
-    """Full name and area answers. Only active while an onboarding run is open."""
+    """Typed text while an onboarding run is open: nothing is typed any more,
+    so point the officer at the right button instead of going silent."""
     data = state(context)
     message = update.message
     if not data or message is None:
         return False
-
-    value = " ".join((message.text or "").split())[:120]
-    if not value:
+    if not " ".join((message.text or "").split()):
         return False
+
+    language = data.get("language") or "en"
+    if data.get("step") == "area":
+        await message.reply_text(text(language, "location_only"), parse_mode="HTML",
+                                 reply_markup=location_keyboard(language))
+        return True
+    await message.reply_text(text(language, "pick_from_list"), parse_mode="HTML")
+    return True
+
+
+async def handle_location(update, context) -> bool:
+    """GPS location shared from the 📍 button: resolve the area and register."""
+    data = state(context)
+    message = update.message
+    if not data or message is None or message.location is None:
+        return False
+    language = data.get("language") or "en"
+    if data.get("step") != "area":
+        await message.reply_text(text(language, "pick_from_list"), parse_mode="HTML")
+        return True
+
+    lat, lon = message.location.latitude, message.location.longitude
+    try:
+        found = await asyncio.to_thread(geo.reverse_geocode, lat, lon)
+    except Exception as exc:                  # geocoding must never block registration
+        logger.error("Officer location lookup failed: %s", exc)
+        found = {}
+    area = (found or {}).get("area", "").strip()
+    if area.lower() == "unknown area":
+        area = ""                              # unresolved -> district-wide, admin can refine
+
+    data["lat"], data["lon"] = lat, lon
+    data["area"] = area
+    data["area_type"] = _area_type(area) if area else "district"
+    context.user_data[STATE] = data
 
     db = SessionLocal()
     try:
-        chat_id = update.effective_chat.id
-        language = data.get("language") or "en"
-
-        if data.get("step") == "name":
-            if len(value) < 3 or not any(char.isalpha() for char in value):
-                await message.reply_text(text(language, "name_invalid"), parse_mode="HTML")
-                return True
-            data["name"] = value
-            data["step"] = "area"
-            context.user_data[STATE] = data
-            await _next_step(db, data, context, chat_id, language)
-            return True
-
-        if data.get("step") == "area":
-            data["area"] = value
-            data["area_type"] = _area_type(value)
-            context.user_data[STATE] = data
-            body, _pending = _finish(db, context, chat_id)
-            _clear(context)
-            await message.reply_text(body, parse_mode="HTML")
-            return True
-
-        await message.reply_text(text(language, "pick_from_list"), parse_mode="HTML")
+        body, _pending = _finish(db, context, update.effective_chat.id)
+        _clear(context)
+        await message.reply_text(body, parse_mode="HTML", reply_markup=_remove_keyboard())
         return True
     except Exception as exc:
-        logger.error("Officer onboarding answer failed: %s", exc)
-        return False
+        logger.error("Officer onboarding location failed: %s", exc)
+        await message.reply_text("Something went wrong - please open your link again.",
+                                 reply_markup=_remove_keyboard())
+        _clear(context)
+        return True
     finally:
         db.close()
 
@@ -466,7 +510,8 @@ async def cancel(update, context) -> None:
     data = state(context)
     language = (data or {}).get("language") or "en"
     _clear(context)
-    await update.message.reply_text(text(language, "cancelled"), parse_mode="HTML")
+    await update.message.reply_text(text(language, "cancelled"), parse_mode="HTML",
+                                    reply_markup=_remove_keyboard())
 
 
 def register_handlers(application) -> None:
@@ -481,3 +526,6 @@ def register_handlers(application) -> None:
     # onboarding run is actually open in user_data.
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text), group=2)
+    # GPS answer. Group 3 so it never competes with the text handler above; the
+    # citizen conversation (group 0) only takes a location inside its own state.
+    application.add_handler(MessageHandler(filters.LOCATION, handle_location), group=3)

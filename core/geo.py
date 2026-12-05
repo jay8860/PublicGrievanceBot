@@ -11,6 +11,8 @@ from datetime import datetime, timedelta
 from math import asin, cos, radians, sin, sqrt
 from typing import Iterable, Optional
 
+import requests
+
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -21,6 +23,41 @@ logger = logging.getLogger(__name__)
 OPEN_STATUSES = ("NEW", "ASSIGNED", "ACKNOWLEDGED", "IN_PROGRESS", "ESCALATED", "REOPENED")
 DUPLICATE_RADIUS_M = 500.0
 DUPLICATE_WINDOW_HOURS = 72
+
+
+def reverse_geocode(lat, lon):
+    """
+    Reverse Geocodes Lat/Lon to get Pin Code and Area.
+    Uses OpenStreetMap Nominatim API (Free).
+    """
+    try:
+        url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lon}"
+        headers = {'User-Agent': 'PublicGrievanceBot/1.0 (jayantnahata@example.com)'}
+        response = requests.get(url, headers=headers, timeout=5)
+        
+        if response.status_code == 200:
+            data = response.json()
+            address = data.get('address', {})
+            
+            pincode = address.get('postcode', '')
+            
+            # Smart Area Detection
+            # Prefer: Suburb > Neighbourhood > Residential > Village > City District > City
+            area = (
+                address.get('suburb') or 
+                address.get('neighbourhood') or 
+                address.get('residential') or
+                address.get('village') or
+                address.get('city_district') or
+                address.get('city') or
+                "Unknown Area"
+            )
+            
+            return {"pincode": pincode, "area": area}
+    except Exception as e:
+        logger.error(f"Geocoding Error: {e}")
+    
+    return {"pincode": "", "area": ""}
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

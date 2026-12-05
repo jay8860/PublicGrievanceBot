@@ -370,10 +370,12 @@ def reopen(db: Session, complaint: Complaint, *, reason: str, actor_type: str = 
                entity="complaint", entity_id=complaint.id, detail={"reason": reason})
     db.commit()
 
-    officer = (db.query(Officer)
-               .filter(Officer.department_id == complaint.department_id, Officer.level == 1,
-                       Officer.active.is_(True))
-               .order_by(Officer.created_at.asc()).first())
+    officer = None
+    if complaint.department_id:          # same department only; else -> NEEDS_REVIEW
+        officer = (db.query(Officer)
+                   .filter(Officer.department_id == complaint.department_id,
+                           Officer.level == 1, Officer.active.is_(True))
+                   .order_by(Officer.created_at.asc()).first())
     return escalation.assign(db, complaint, officer, actor_type=actor_type, actor_id=actor_id,
                              reason=f"reopened: {reason}")
 
@@ -454,3 +456,64 @@ def revoke_telegram_access(db: Session, officer: Officer, reason: str, actor: st
     db.commit()
 
 
+
+
+# ------------------------------------------------------------- officer removal
+def delete_officer(db: Session, officer: Officer, actor: str) -> dict:
+    """Remove an officer for good, without losing any complaint.
+
+    * Their open tickets go to another active officer of the **same department**
+      at the same level (same area rules as normal routing). If nobody fits,
+      the ticket goes to NEEDS_REVIEW for an administrator - never to another
+      department.
+    * Closed tickets keep their full history; only the officer link is cleared.
+    * Child rows are removed explicitly because SQLite does not enforce the
+      ``ON DELETE`` rules unless foreign keys are switched on.
+    """
+    from .geo import OPEN_STATUSES, find_officer
+    from .models import OfficerJurisdiction, OfficerRegistration
+
+    officer_id = officer.id
+    snapshot = {"full_name": officer.full_name, "designation": officer.designation,
+                "department_id": officer.department_id, "level": officer.level,
+                "telegram_chat_id": officer.telegram_chat_id}
+
+    # 1. Take them out of routing first, so they can never be picked again.
+    officer.active = False
+    officer.available = False
+    db.flush()
+
+    # 2. Hand over open tickets inside the same department only.
+    reassigned, to_review = [], []
+    open_tickets = (db.query(Complaint)
+                    .filter(Complaint.assigned_officer_id == officer_id,
+                            Complaint.status.in_(OPEN_STATUSES))
+                    .all())
+    for complaint in open_tickets:
+        successor = None
+        if complaint.department_id:
+            successor = find_officer(db, department_id=complaint.department_id,
+                                     level=complaint.level, ward=complaint.ward,
+                                     village=complaint.village, block=complaint.block,
+                                     area=complaint.area)
+        if successor is not None and successor.department_id != complaint.department_id:
+            successor = None                       # belt and braces: same department only
+        escalation.assign(db, complaint, successor, actor_type="admin", actor_id=actor,
+                          reason=f"officer {snapshot['full_name']} removed")
+        (reassigned if successor else to_review).append(complaint.ticket_ref)
+
+    # 3. Detach everything else that points at this officer.
+    (db.query(Complaint).filter(Complaint.assigned_officer_id == officer_id)
+       .update({Complaint.assigned_officer_id: None}, synchronize_session=False))
+    (db.query(Officer).filter(Officer.reports_to_id == officer_id)
+       .update({Officer.reports_to_id: None}, synchronize_session=False))
+    for model in (OfficerJurisdiction, TelegramMapping, InvitationCode, OfficerRegistration):
+        db.query(model).filter(model.officer_id == officer_id).delete(synchronize_session=False)
+
+    log_action(db, "officer.delete", actor_type="admin", actor_id=actor,
+               entity="officer", entity_id=officer_id,
+               detail={**snapshot, "reassigned": reassigned, "needs_review": to_review})
+    db.delete(officer)
+    db.commit()
+    return {"deleted": True, "id": officer_id,
+            "reassigned": len(reassigned), "needs_review": len(to_review)}

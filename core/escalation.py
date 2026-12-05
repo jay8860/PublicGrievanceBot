@@ -215,6 +215,8 @@ def route_new(db: Session, complaint: Complaint, **actor) -> Complaint:
 # --------------------------------------------------------------------- the tick
 def _escalation_target(db: Session, complaint: Complaint) -> Optional[Officer]:
     """Next responsible officer: level+1 in the same department/jurisdiction."""
+    if not complaint.department_id:
+        return None              # never hand an unclassified ticket to "no department" staff
     next_level = complaint.level + 1
     officer = find_officer(db, department_id=complaint.department_id, level=next_level,
                            ward=complaint.ward, village=complaint.village,

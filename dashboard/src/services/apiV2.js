@@ -65,6 +65,7 @@ export const OfficerApi = {
   codes: (id) => http.get(`/officers/${id}/codes`),
   approve: (id) => http.post(`/officers/${id}/approve`),
   reject: (id) => http.post(`/officers/${id}/reject`),
+  remove: (id) => http.delete(`/officers/${id}`),
 };
 
 // Official posts per department (designation -> level mapping).

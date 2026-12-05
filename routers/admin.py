@@ -695,6 +695,14 @@ def approve_officer(officer_id: str, db: Session = Depends(get_session),
     return officer_out(db, officer)
 
 
+@router.delete("/officers/{officer_id}")
+def delete_officer(officer_id: str, db: Session = Depends(get_session),
+                   principal: Principal = Depends(require_admin)):
+    """Remove an officer. Open tickets move to the same department (or review)."""
+    officer = _officer(db, officer_id)
+    return service.delete_officer(db, officer, principal.username)
+
+
 @router.post("/officers/{officer_id}/reject")
 def reject_officer(officer_id: str, db: Session = Depends(get_session),
                    principal: Principal = Depends(require_admin)):
@@ -817,7 +825,9 @@ def assign_complaint(complaint_id: str, payload: AssignIn,
                      principal: Principal = Depends(require_admin)):
     complaint = _complaint(db, complaint_id)
     officer = _officer(db, payload.officer_id) if payload.officer_id else None
-    if (officer and complaint.department_id and officer.department_id
+    # A ticket only ever goes to an officer of its own department. An officer
+    # with no department is refused too (it used to slip through this check).
+    if (officer and complaint.department_id
             and complaint.department_id != officer.department_id):
         raise HTTPException(400, "That officer belongs to a different department")
     escalation.assign(db, complaint, officer, actor_type="admin",

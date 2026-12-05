@@ -88,39 +88,9 @@ def get_image_hash(image_bytes: bytes) -> str:
     """Returns MD5 hash of image bytes for duplicate detection."""
     return hashlib.md5(image_bytes).hexdigest()
 
-def get_address_details(lat, lon):
-    """
-    Reverse Geocodes Lat/Lon to get Pin Code and Area.
-    Uses OpenStreetMap Nominatim API (Free).
-    """
-    try:
-        url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lon}"
-        headers = {'User-Agent': 'PublicGrievanceBot/1.0 (jayantnahata@example.com)'}
-        response = requests.get(url, headers=headers, timeout=5)
-        
-        if response.status_code == 200:
-            data = response.json()
-            address = data.get('address', {})
-            
-            pincode = address.get('postcode', '')
-            
-            # Smart Area Detection
-            # Prefer: Suburb > Neighbourhood > Residential > Village > City District > City
-            area = (
-                address.get('suburb') or 
-                address.get('neighbourhood') or 
-                address.get('residential') or
-                address.get('village') or
-                address.get('city_district') or
-                address.get('city') or
-                "Unknown Area"
-            )
-            
-            return {"pincode": pincode, "area": area}
-    except Exception as e:
-        logging.error(f"Geocoding Error: {e}")
-    
-    return {"pincode": "", "area": ""}
+# Reverse geocoding lives in core.geo so officer onboarding resolves a GPS
+# point to exactly the same area name a citizen complaint gets.
+from core.geo import reverse_geocode as get_address_details  # noqa: E402
 
 # --- BOT FUNCTIONS ---
 
@@ -385,16 +355,32 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
     # --- NOTIFY OFFICER ---
-    notify_chat_id = category_data.get("L1_ChatID") or DEFAULT_OFFICER_CHAT_ID
-
+    # The platform routes by the AI's department and only ever notifies an
+    # officer of THAT department. Once it has recorded the ticket, the old
+    # Sheets mapping (category -> some chat, no department check) must not
+    # send it anywhere else:
+    #   assigned             -> the platform already notified the right officer
+    #   recorded, unassigned -> only the admin fallback chat, as "needs review"
+    #   platform unavailable -> legacy Sheets path, so no ticket is ever lost
+    platform_recorded = bool(platform.get("ticket"))
     if platform.get("assigned"):
-        # The platform already notified the officer (with action buttons), so
-        # skip the legacy notification to avoid sending the same thing twice.
         notify_chat_id = None
+    elif platform_recorded:
+        notify_chat_id = DEFAULT_OFFICER_CHAT_ID
+    else:
+        notify_chat_id = category_data.get("L1_ChatID") or DEFAULT_OFFICER_CHAT_ID
+
+    if platform_recorded:
+        headline = (f"🟠 <b>Needs review - no officer available in "
+                    f"{platform.get('department') or 'the matched department'}</b>\n"
+                    f"🏛 <b>Ref:</b> {platform.get('ticket')}\n")
+    else:
+        headline = "🚨 <b>New Grievance Assigned!</b>\n"
+
     if ENABLE_OFFICER_NOTIFICATIONS and notify_chat_id:
         try:
             officer_msg = (
-                f"🚨 <b>New Grievance Assigned!</b>\n"
+                headline +
                 f"🎫 <b>Ticket:</b> #{ticket_id}\n"
                 f"📂 <b>Category:</b> {category}\n"
                 f"📍 <b>Area:</b> {geo_info.get('area')} ({geo_info.get('pincode')})\n"
@@ -416,7 +402,7 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"✅ <b>Ticket Registered Successfully!</b>\n\n"
         f"📂 <b>Category:</b> {category}\n"
         f"⚠️ <b>Severity:</b> {severity}\n"
-        f"👮 <b>Assigned To:</b> {assigned_officer}\n"
+        f"👮 <b>Assigned To:</b> {platform.get('assigned_to') or assigned_officer}\n"
         f"📍 <b>Location:</b> <a href='{map_link}'>View on Map</a>\n"
         f"🎯 <b>Accuracy:</b> {accuracy}m\n"
         f"🎫 <b>Ticket ID:</b> #{ticket_id}\n\n"

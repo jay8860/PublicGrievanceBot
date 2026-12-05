@@ -88,3 +88,131 @@ def test_workload_balance_prefers_the_less_loaded_officer(db):
                                          category_label="Road Infra")
     # busy has 1 open, busy_second has 1 open, idle has 0 -> idle wins
     assert complaint.assigned_officer_id == idle.id
+
+
+# --------------------------------------------- department isolation + removal
+def test_ticket_never_goes_to_another_department_even_in_the_same_ward(db):
+    """AI says PWD; only an Electricity officer covers the ward -> review, not him."""
+    depts = ensure_seed(db)
+    _officer(db, depts["ELECTRICITY"].id, "Lineman Ward B", jurisdiction_type="ward",
+             jurisdiction_value="Ward B", ward="Ward B")
+    _officer(db, None, "No-department officer")
+
+    complaint = service.create_complaint(db, citizen_chat_id="c-10", description="Pothole",
+                                         category_label="Road Infra", ward="Ward B")
+    assert complaint.department_id == depts["PWD"].id
+    assert complaint.status == "NEEDS_REVIEW"
+    assert complaint.assigned_officer_id is None
+
+
+def test_each_department_gets_only_its_own_tickets(db):
+    depts = ensure_seed(db)
+    pwd = _officer(db, depts["PWD"].id, "PWD Sub-Engineer")
+    power = _officer(db, depts["ELECTRICITY"].id, "Lineman")
+
+    road = service.create_complaint(db, citizen_chat_id="c-11", description="Pothole",
+                                    category_label="Road Infra", ward="Ward 1")
+    light = service.create_complaint(db, citizen_chat_id="c-12", description="No power",
+                                     category_label="Power Outage", ward="Ward 1")
+    assert road.assigned_officer_id == pwd.id
+    assert light.assigned_officer_id == power.id
+
+
+def test_deleting_an_officer_hands_open_tickets_to_the_same_department_only(db):
+    from core.models import ComplaintHistory, OfficerRegistration, TelegramMapping
+
+    depts = ensure_seed(db)
+    leaving = _officer(db, depts["PWD"].id, "Leaving Officer")
+    open_ticket = service.create_complaint(db, citizen_chat_id="c-20", description="Pothole",
+                                           category_label="Road Infra", ward="Ward 1")
+    closed_ticket = service.create_complaint(db, citizen_chat_id="c-21", description="Pothole",
+                                             category_label="Road Infra", ward="Ward 1")
+    closed_ticket.status = "CLOSED"
+    leaving.telegram_chat_id = "999"
+    db.add(TelegramMapping(chat_id="999", officer_id=leaving.id))
+    db.add(OfficerRegistration(officer_id=leaving.id, status="approved"))
+    db.commit()
+    assert open_ticket.assigned_officer_id == leaving.id
+
+    # same ward, other department: must NOT receive the PWD ticket
+    _officer(db, depts["ELECTRICITY"].id, "Lineman")
+    successor = _officer(db, depts["PWD"].id, "Next PWD Officer")
+
+    result = service.delete_officer(db, leaving, "admin")
+    assert result == {"deleted": True, "id": result["id"], "reassigned": 1, "needs_review": 0}
+
+    db.expire_all()
+    assert db.get(Officer, result["id"]) is None
+    assert db.get(Complaint, open_ticket.id).assigned_officer_id == successor.id
+    closed = db.get(Complaint, closed_ticket.id)
+    assert closed.assigned_officer_id is None and closed.status == "CLOSED"
+    assert db.query(ComplaintHistory).filter(
+        ComplaintHistory.complaint_id == closed_ticket.id).count() >= 1   # history kept
+    assert db.query(TelegramMapping).filter(TelegramMapping.chat_id == "999").count() == 0
+    assert db.get(OfficerRegistration, result["id"]) is None
+
+
+def test_deleting_the_only_department_officer_sends_tickets_to_review(db):
+    depts = ensure_seed(db)
+    only = _officer(db, depts["PWD"].id, "Only PWD Officer")
+    _officer(db, depts["ELECTRICITY"].id, "Lineman")
+    ticket = service.create_complaint(db, citizen_chat_id="c-30", description="Pothole",
+                                      category_label="Road Infra", ward="Ward 1")
+
+    result = service.delete_officer(db, only, "admin")
+    assert result["needs_review"] == 1 and result["reassigned"] == 0
+    db.expire_all()
+    ticket = db.get(Complaint, ticket.id)
+    assert ticket.status == "NEEDS_REVIEW"
+    assert ticket.assigned_officer_id is None
+
+
+def test_api_deletes_officer_and_refuses_cross_department_assignment(db):
+    from fastapi.testclient import TestClient
+
+    import api
+    from core.security import create_token
+
+    depts = ensure_seed(db)
+    headers = {"Authorization": f"Bearer {create_token('admin', role='admin')}"}
+    pwd = _officer(db, depts["PWD"].id, "PWD Officer")
+    nodept = _officer(db, None, "Floating Officer")
+    power = _officer(db, depts["ELECTRICITY"].id, "Lineman")
+    ticket = service.create_complaint(db, citizen_chat_id="c-40", description="Pothole",
+                                      category_label="Road Infra", ward="Ward 1")
+    pwd_id, nodept_id, power_id, ticket_id = pwd.id, nodept.id, power.id, ticket.id
+
+    with TestClient(api.app) as client:
+        for other in (power_id, nodept_id):
+            resp = client.post(f"/api/v2/complaints/{ticket_id}/assign", headers=headers,
+                               json={"officer_id": other})
+            assert resp.status_code == 400
+
+        resp = client.delete(f"/api/v2/officers/{pwd_id}", headers=headers)
+        assert resp.status_code == 200 and resp.json()["needs_review"] == 1
+        assert client.delete(f"/api/v2/officers/{pwd_id}", headers=headers).status_code == 404
+        assert client.delete(f"/api/v2/officers/{power_id}").status_code in (401, 403)
+
+
+def test_bot_reply_reports_the_platform_department(db):
+    from core import bot_hooks
+
+    depts = ensure_seed(db)
+    _officer(db, depts["PWD"].id, "PWD Officer").designation = "Sub-Engineer"
+    db.commit()
+
+    routed = bot_hooks.record_complaint(citizen_chat_id="c-50",
+                                        analysis={"category": "Road Infra"}, lat=None,
+                                        lon=None, accuracy=None, geo_info={},
+                                        photo_file_id="")
+    assert routed["assigned"] is True
+    assert routed["department"] == depts["PWD"].name
+    assert routed["assigned_to"] == f"Sub-Engineer - {depts['PWD'].name}"
+
+    review = bot_hooks.record_complaint(citizen_chat_id="c-51",
+                                        analysis={"category": "Power Outage"}, lat=None,
+                                        lon=None, accuracy=None, geo_info={},
+                                        photo_file_id="")
+    assert review["assigned"] is False and review["ticket"]
+    assert review["department"] == depts["ELECTRICITY"].name
+    assert review["assigned_to"] == "District office (review)"

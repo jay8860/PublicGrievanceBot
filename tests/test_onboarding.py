@@ -363,13 +363,16 @@ class _FakeMessage:
     def __init__(self):
         self.welcome = None
         self.replies = []
+        self.markups = []
         self.text = ""
+        self.location = None
 
     async def reply_html(self, text):
         self.welcome = text
 
     async def reply_text(self, text, **kwargs):
         self.replies.append(text)
+        self.markups.append(kwargs.get("reply_markup"))
 
 
 class _FakeBot:
@@ -377,9 +380,10 @@ class _FakeBot:
         self.sent = []
 
     async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
-        buttons = ([button.text for row in reply_markup.inline_keyboard for button in row]
-                   if reply_markup else [])
-        self.sent.append({"text": text, "buttons": buttons})
+        rows = (getattr(reply_markup, "inline_keyboard", None)
+                or getattr(reply_markup, "keyboard", None) or [])
+        buttons = [button.text for row in rows for button in row]
+        self.sent.append({"text": text, "buttons": buttons, "markup": reply_markup})
 
 
 class _FakeQuery:
@@ -405,7 +409,9 @@ class _FakeUpdate:
         self.message = _FakeMessage()
         self.callback_query = None
         self.effective_chat = type("Chat", (), {"id": 777})()
-        self.effective_user = type("User", (), {"mention_html": lambda self=None: "@citizen"})()
+        self.effective_user = type("User", (), {
+            "mention_html": lambda self=None: "@citizen",
+            "first_name": "Sunita", "last_name": "Sahu", "username": "sunita_s"})()
 
 
 class _FakeContext:
@@ -443,9 +449,23 @@ def test_invite_start_runs_onboarding_instead_of_the_welcome(db):
 
 
 # ------------------------------------------------ the full onboarding sequence
-def test_full_onboarding_flow_from_link_to_officer(db):
-    """Regression: every tap must advance the flow (a swallowed tap looked dead)."""
+def _share_location(update, lat=18.4, lon=81.66):
+    update.message = _FakeMessage()
+    update.message.location = type("Loc", (), {"latitude": lat, "longitude": lon})()
+
+
+def test_full_onboarding_flow_from_link_to_officer(db, monkeypatch):
+    """Name comes from Telegram, area from GPS - the officer types nothing."""
     import asyncio
+
+    from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove
+
+    from core import geo
+
+    looked_up = []
+    monkeypatch.setattr(geo, "reverse_geocode",
+                        lambda lat, lon: looked_up.append((lat, lon)) or
+                        {"area": "Ward 4", "pincode": "494111"})
 
     depts = ensure_seed(db)
     link = invites.create(db, created_by="admin", department_id=depts["SBM"].id,
@@ -466,28 +486,32 @@ def test_full_onboarding_flow_from_link_to_officer(db):
     assert bot.sent[-1]["text"].startswith("Select your designation.")
     assert "Safai Karmachari" in bot.sent[-1]["buttons"]
 
-    # 3. pick a designation -> name request
+    # 3. pick a designation -> straight to the GPS button (no name question)
     row = designations.for_department(db, depts["SBM"].id)[0]
     update.callback_query = _FakeQuery(f"oreg:des:{row.id}")
     asyncio.run(onboarding.handle_callback(update, context))
     assert update.callback_query.answers == 1
-    assert bot.sent[-1]["text"].startswith("Send your full name.")
+    assert "share your current location" in bot.sent[-1]["text"]
+    markup = bot.sent[-1]["markup"]
+    assert isinstance(markup, ReplyKeyboardMarkup)
+    assert markup.keyboard[0][0].request_location is True
 
-    # 4. type the name -> area request with the district button
-    update.message = _FakeMessage()
-    update.message.text = "Sunita Sahu"
-    asyncio.run(onboarding.handle_text(update, context))
-    assert "ward, block or village" in bot.sent[-1]["text"]
-    assert bot.sent[-1]["buttons"] == ["Entire district"]
-
-    # 5. type the area -> officer created
+    # 4. typing instead of sharing -> pointed back at the button, nothing created
     update.message = _FakeMessage()
     update.message.text = "Ward 4"
     asyncio.run(onboarding.handle_text(update, context))
+    assert "Share my location" in update.message.replies[-1]
+    assert db.query(Officer).filter(Officer.telegram_chat_id == "777").count() == 0
+
+    # 5. share GPS -> officer created, keyboard removed
+    _share_location(update)
+    assert asyncio.run(onboarding.handle_location(update, context)) is True
+    assert looked_up == [(18.4, 81.66)]
     assert "You are registered." in update.message.replies[-1]
+    assert isinstance(update.message.markups[-1], ReplyKeyboardRemove)
 
     officer = db.query(Officer).filter(Officer.telegram_chat_id == "777").one()
-    assert officer.full_name == "Sunita Sahu"
+    assert officer.full_name == "Sunita Sahu"                  # from Telegram profile
     assert officer.designation == "Safai Karmachari"
     assert officer.level == 1
     assert officer.jurisdiction_type == "ward"
@@ -519,14 +543,21 @@ def test_bot_offers_only_stage_1_and_2_designations(db):
     assert context.user_data[onboarding.STATE]["designation_id"] == ""
 
 
-def test_entire_district_button_creates_a_district_officer(db):
+def test_unresolved_gps_registers_a_district_wide_officer(db, monkeypatch):
+    """Geocoder down or 'Unknown Area' -> still registered, district-wide."""
     import asyncio
+
+    from core import geo
+
+    monkeypatch.setattr(geo, "reverse_geocode",
+                        lambda lat, lon: {"area": "Unknown Area", "pincode": ""})
 
     depts = ensure_seed(db)
     link = invites.create(db, created_by="admin", department_id=depts["PWD"].id)
     bot = _FakeBot()
     context = _FakeContext([f"inv_{link.token}"], bot=bot)
     update = _FakeUpdate()
+    update.effective_user.last_name = ""
 
     asyncio.run(onboarding.begin(update, context, context.args[0]))
     update.callback_query = _FakeQuery("oreg:lang:hi")
@@ -534,16 +565,31 @@ def test_entire_district_button_creates_a_district_officer(db):
     row = designations.for_department(db, depts["PWD"].id)[0]
     update.callback_query = _FakeQuery(f"oreg:des:{row.id}")
     asyncio.run(onboarding.handle_callback(update, context))
+    assert "लोकेशन" in bot.sent[-1]["text"]
 
-    context.user_data[onboarding.STATE]["name"] = "Anil Sahu"
-    context.user_data[onboarding.STATE]["step"] = "area"
-    update.callback_query = _FakeQuery("oreg:area:district")
-    asyncio.run(onboarding.handle_callback(update, context))
+    _share_location(update)
+    asyncio.run(onboarding.handle_location(update, context))
 
     officer = db.query(Officer).filter(Officer.telegram_chat_id == "777").one()
+    assert officer.full_name == "Sunita"
     assert officer.jurisdiction_type == "district"
     assert officer.jurisdiction_value == ""
     assert officer.designation == "Sub-Engineer"
+
+
+def test_location_outside_onboarding_is_left_to_the_citizen_flow(db):
+    import asyncio
+
+    update, context = _FakeUpdate(), _FakeContext([])
+    _share_location(update)
+    assert asyncio.run(onboarding.handle_location(update, context)) is False
+    assert update.message.replies == []
+
+
+def test_telegram_name_falls_back_to_username():
+    user = type("U", (), {"first_name": "", "last_name": None, "username": "anil_pwd"})()
+    assert onboarding.telegram_name(user) == "anil_pwd"
+    assert onboarding.telegram_name(None) == "Officer"
 
 
 def test_tap_after_a_restart_tells_the_officer_to_reopen_the_link(db):

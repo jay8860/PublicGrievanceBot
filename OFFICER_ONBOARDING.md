@@ -17,9 +17,14 @@ The officer opens the link, and the bot walks them through:
 | 1 | **Choose your language** — English / हिंदी | `officer_registrations.language` |
 | 2 | Department (skipped when the link is department-scoped) | `officers.department_id` |
 | 3 | **Select your designation** — buttons from that department's ladder | `officers.designation` |
-| 4 | Send your full name | `officers.full_name` |
-| 5 | Which ward / block / village, or "Entire district" | `jurisdiction_type`, `jurisdiction_value`, `officer_jurisdictions` |
-| 6 | "You are registered" — designation, department, area. **No level.** | `officers.level` (hidden) |
+| 4 | **📍 Share my location** (Telegram GPS button) — area is looked up from the point with the same reverse-geocoder citizen complaints use | `jurisdiction_type`, `jurisdiction_value`, `officer_jurisdictions` (coordinates in the audit log) |
+| 5 | "You are registered" — designation, department, area. **No level.** | `officers.level` (hidden) |
+
+Nothing is typed. The **name comes from the Telegram profile** (first + last
+name, else the @username) into `officers.full_name`. If the GPS point cannot be
+resolved to an area, the officer is registered **district-wide** and an admin
+can narrow the area on the Officers page. The location button only works in the
+Telegram **mobile** app; on desktop the bot keeps asking for it.
 
 ## The ladders (designation → level)
 

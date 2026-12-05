@@ -10,7 +10,7 @@ import re
 from config import get_env
 
 from .db import SessionLocal
-from .models import Complaint, Officer
+from .models import Complaint, Department, Officer
 from . import service
 
 logger = logging.getLogger(__name__)
@@ -56,7 +56,18 @@ def record_complaint(*, citizen_chat_id, analysis: dict, lat, lon, accuracy,
         )
         assigned = complaint.assigned_officer_id is not None
         queued = complaint.status == "NEEDS_REVIEW"
+        department = (db.get(Department, complaint.department_id)
+                      if complaint.department_id else None)
+        dept_name = department.name if department else ""
+        officer = db.get(Officer, complaint.assigned_officer_id) if assigned else None
+        if officer is not None:
+            # Designation + department only: the citizen never sees a level.
+            assigned_to = " - ".join(part for part in
+                                     (officer.designation or "Officer", dept_name) if part)
+        else:
+            assigned_to = "District office (review)"
         return {"ticket": complaint.ticket_ref, "assigned": assigned,
+                "department": dept_name, "assigned_to": assigned_to,
                 "note": "" if assigned else ("Sent to administrative review." if queued
                                              else "Queued for administrative review.")}
     except Exception as exc:
