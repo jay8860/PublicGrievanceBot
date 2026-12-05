@@ -184,9 +184,15 @@ def _department_options(db):
     return [(dept.name, dept.id) for dept in rows]
 
 
+def _telegram_designation(row) -> bool:
+    """Only stage 1-2 posts register over Telegram; L3/L4 are dashboard-only."""
+    return row is not None and int(row.level or 1) <= TELEGRAM_MAX_LEVEL
+
+
 def _designations_text(db, department_id, language):
     rows = designations.for_department(db, department_id)
-    return [(designations.label(row, language), row.id) for row in rows]
+    return [(designations.label(row, language), row.id)
+            for row in rows if _telegram_designation(row)]
 
 
 def _next_step(db, state_dict, context, chat_id, language):
@@ -369,7 +375,7 @@ async def handle_callback(update, context) -> None:
             data["step"] = "designation"
         elif action == "des":
             row = designations.find(db, data.get("department_id") or "", value)
-            if not row:
+            if not _telegram_designation(row):   # also blocks taps on an old L3/L4 button
                 await query.answer(text(language, "pick_from_list"), show_alert=True)
                 return
             data["designation_id"] = row.id

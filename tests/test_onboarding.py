@@ -402,6 +402,30 @@ def test_full_onboarding_flow_from_link_to_officer(db):
     assert onboarding.STATE not in context.user_data
 
 
+def test_bot_offers_only_stage_1_and_2_designations(db):
+    """L3/L4 posts are dashboard-only: no button, and an old button is refused."""
+    import asyncio
+
+    depts = ensure_seed(db)
+    link = invites.create(db, created_by="admin", department_id=depts["SBM"].id)
+    bot = _FakeBot()
+    context = _FakeContext([f"inv_{link.token}"], bot=bot)
+    update = _FakeUpdate()
+
+    asyncio.run(onboarding.begin(update, context, context.args[0]))
+    update.callback_query = _FakeQuery("oreg:lang:en")
+    asyncio.run(onboarding.handle_callback(update, context))
+    assert set(bot.sent[-1]["buttons"]) == {"Safai Karmachari", "Cluster Coordinator (CC)",
+                                            "Block Coordinator (BC)"}
+
+    senior = next(row for row in designations.for_department(db, depts["SBM"].id)
+                  if row.level == 4)
+    update.callback_query = _FakeQuery(f"oreg:des:{senior.id}")
+    asyncio.run(onboarding.handle_callback(update, context))
+    assert context.user_data[onboarding.STATE]["step"] == "designation"
+    assert context.user_data[onboarding.STATE]["designation_id"] == ""
+
+
 def test_entire_district_button_creates_a_district_officer(db):
     import asyncio
 
