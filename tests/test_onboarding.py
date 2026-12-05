@@ -270,6 +270,7 @@ class _FakeMessage:
     def __init__(self):
         self.welcome = None
         self.replies = []
+        self.text = ""
 
     async def reply_html(self, text):
         self.welcome = text
@@ -278,16 +279,46 @@ class _FakeMessage:
         self.replies.append(text)
 
 
+class _FakeBot:
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None):
+        buttons = ([button.text for row in reply_markup.inline_keyboard for button in row]
+                   if reply_markup else [])
+        self.sent.append({"text": text, "buttons": buttons})
+
+
+class _FakeQuery:
+    """Counts answers so a double-answer (ignored by Telegram) is caught."""
+
+    def __init__(self, data):
+        self.data = data
+        self.answers = 0
+        self.alerts = []
+        self.message = _FakeMessage()
+
+    async def answer(self, text=None, show_alert=False):
+        self.answers += 1
+        if text and show_alert:
+            self.alerts.append(text)
+
+    async def edit_message_reply_markup(self, reply_markup=None):
+        return None
+
+
 class _FakeUpdate:
     def __init__(self):
         self.message = _FakeMessage()
+        self.callback_query = None
         self.effective_chat = type("Chat", (), {"id": 777})()
         self.effective_user = type("User", (), {"mention_html": lambda self=None: "@citizen"})()
 
 
 class _FakeContext:
-    def __init__(self, args):
-        self.args = args
+    def __init__(self, args=None, bot=None):
+        self.args = args or []
+        self.bot = bot or _FakeBot()
         self.user_data = {}
 
 
@@ -316,3 +347,98 @@ def test_invite_start_runs_onboarding_instead_of_the_welcome(db):
 
     assert update.message.welcome is None            # citizen welcome skipped
     assert any("not recognised" in reply for reply in update.message.replies)
+
+
+# ------------------------------------------------ the full onboarding sequence
+def test_full_onboarding_flow_from_link_to_officer(db):
+    """Regression: every tap must advance the flow (a swallowed tap looked dead)."""
+    import asyncio
+
+    depts = ensure_seed(db)
+    link = invites.create(db, created_by="admin", department_id=depts["SBM"].id,
+                          max_uses=3)
+    bot = _FakeBot()
+    context = _FakeContext([f"inv_{link.token}"], bot=bot)
+    update = _FakeUpdate()
+
+    # 1. open the link -> language buttons
+    asyncio.run(onboarding.begin(update, context, context.args[0]))
+    assert bot.sent[-1]["text"].startswith("<b>Welcome.</b>")
+    assert set(bot.sent[-1]["buttons"]) == {"English", "हिंदी"}
+
+    # 2. pick English -> department comes from the link, so designations show
+    update.callback_query = _FakeQuery("oreg:lang:en")
+    asyncio.run(onboarding.handle_callback(update, context))
+    assert update.callback_query.answers == 1
+    assert bot.sent[-1]["text"].startswith("Select your designation.")
+    assert "Safai Karmachari" in bot.sent[-1]["buttons"]
+
+    # 3. pick a designation -> name request
+    row = designations.for_department(db, depts["SBM"].id)[0]
+    update.callback_query = _FakeQuery(f"oreg:des:{row.id}")
+    asyncio.run(onboarding.handle_callback(update, context))
+    assert update.callback_query.answers == 1
+    assert bot.sent[-1]["text"].startswith("Send your full name.")
+
+    # 4. type the name -> area request with the district button
+    update.message = _FakeMessage()
+    update.message.text = "Sunita Sahu"
+    asyncio.run(onboarding.handle_text(update, context))
+    assert "ward, block or village" in bot.sent[-1]["text"]
+    assert bot.sent[-1]["buttons"] == ["Entire district"]
+
+    # 5. type the area -> officer created
+    update.message = _FakeMessage()
+    update.message.text = "Ward 4"
+    asyncio.run(onboarding.handle_text(update, context))
+    assert "You are registered." in update.message.replies[-1]
+
+    officer = db.query(Officer).filter(Officer.telegram_chat_id == "777").one()
+    assert officer.full_name == "Sunita Sahu"
+    assert officer.designation == "Safai Karmachari"
+    assert officer.level == 1
+    assert officer.jurisdiction_type == "ward"
+    assert officer.jurisdiction_value == "Ward 4"
+    assert onboarding.STATE not in context.user_data
+
+
+def test_entire_district_button_creates_a_district_officer(db):
+    import asyncio
+
+    depts = ensure_seed(db)
+    link = invites.create(db, created_by="admin", department_id=depts["PWD"].id)
+    bot = _FakeBot()
+    context = _FakeContext([f"inv_{link.token}"], bot=bot)
+    update = _FakeUpdate()
+
+    asyncio.run(onboarding.begin(update, context, context.args[0]))
+    update.callback_query = _FakeQuery("oreg:lang:hi")
+    asyncio.run(onboarding.handle_callback(update, context))
+    row = designations.for_department(db, depts["PWD"].id)[0]
+    update.callback_query = _FakeQuery(f"oreg:des:{row.id}")
+    asyncio.run(onboarding.handle_callback(update, context))
+
+    context.user_data[onboarding.STATE]["name"] = "Anil Sahu"
+    context.user_data[onboarding.STATE]["step"] = "area"
+    update.callback_query = _FakeQuery("oreg:area:district")
+    asyncio.run(onboarding.handle_callback(update, context))
+
+    officer = db.query(Officer).filter(Officer.telegram_chat_id == "777").one()
+    assert officer.jurisdiction_type == "district"
+    assert officer.jurisdiction_value == ""
+    assert officer.designation == "Sub-Engineer"
+
+
+def test_tap_after_a_restart_tells_the_officer_to_reopen_the_link(db):
+    """user_data is memory only: after a redeploy a tap must not vanish."""
+    import asyncio
+
+    ensure_seed(db)
+    update, context = _FakeUpdate(), _FakeContext([])
+    update.callback_query = _FakeQuery("oreg:des:whatever")
+
+    asyncio.run(onboarding.handle_callback(update, context))
+
+    assert update.callback_query.answers == 1        # answered once, no crash
+    assert update.callback_query.alerts
+    assert "expired" in update.callback_query.alerts[0].lower()

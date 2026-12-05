@@ -61,6 +61,8 @@ TEXTS = {
                     "administrator approval."),
         "approved": ("<b>Your account is approved.</b>\nGrievance tickets for your area "
                      "will now arrive in this chat."),
+        "expired": ("This registration session has expired (the bot restarted). "
+                    "Please open your invitation link again."),
         "cancelled": "Registration cancelled. Open your invitation link again to restart.",
         "no_designations": "No posts are configured for this department yet. "
                            "Please contact the district office.",
@@ -99,6 +101,8 @@ TEXTS = {
                     "प्रतीक्षा में है।"),
         "approved": ("<b>आपका खाता स्वीकृत हो गया है।</b>\nआपके क्षेत्र की शिकायतें "
                      "अब इसी चैट में आएँगी।"),
+        "expired": ("यह पंजीकरण सत्र समाप्त हो गया है (बॉट फिर से चालू हुआ)। "
+                    "कृपया अपना आमंत्रण लिंक दोबारा खोलें।"),
         "cancelled": "पंजीकरण रद्द किया गया। दोबारा शुरू करने के लिए अपना लिंक खोलें।",
         "no_designations": "इस विभाग के पद अभी तय नहीं हैं। कृपया ज़िला कार्यालय से संपर्क करें।",
         "done_active": ("<b>आपका पंजीकरण हो गया।</b>\n\n{name}\n{designation} · {department}\n"
@@ -328,12 +332,22 @@ async def begin(update, context, payload: str) -> bool:
 
 
 async def handle_callback(update, context) -> None:
-    """Inline-keyboard choices: language, department, designation, area."""
+    """Inline-keyboard choices: language, department, designation, area.
+
+    Every branch answers the callback exactly once (Telegram ignores a second
+    answer, which used to make a rejected tap look like the bot had died). If the
+    session state is gone - a redeploy restarts the bot and clears ``user_data`` -
+    the officer is told to reopen the link instead of the tap vanishing.
+    """
     query = update.callback_query
-    data = state(context)
     parts = (query.data or "").split(":")
-    if not data or len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
+    if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
         await query.answer()
+        return
+
+    data = state(context)
+    if not data:
+        await query.answer(text("en", "expired"), show_alert=True)
         return
 
     action, value = parts[1], parts[2]
@@ -341,7 +355,6 @@ async def handle_callback(update, context) -> None:
     try:
         chat_id = update.effective_chat.id
         language = data.get("language") or "en"
-        await query.answer()
 
         if action == "lang" and value in TEXTS:
             data["language"] = language = value
@@ -362,6 +375,7 @@ async def handle_callback(update, context) -> None:
             data["designation_id"] = row.id
             data["step"] = "name"
         elif action == "area":
+            await query.answer()
             data["area"] = ""
             data["area_type"] = "district"
             body, _pending = _finish(db, context, chat_id)
@@ -369,8 +383,10 @@ async def handle_callback(update, context) -> None:
             await query.message.reply_text(body, parse_mode="HTML")
             return
         else:
+            await query.answer()
             return
 
+        await query.answer()
         context.user_data[STATE] = data
         try:
             await query.edit_message_reply_markup(reply_markup=None)
@@ -379,6 +395,11 @@ async def handle_callback(update, context) -> None:
         await _next_step(db, data, context, chat_id, language)
     except Exception as exc:
         logger.error("Officer onboarding callback failed: %s", exc)
+        try:
+            await query.answer("Something went wrong - please open your link again.",
+                               show_alert=True)
+        except Exception:
+            pass
     finally:
         db.close()
 
