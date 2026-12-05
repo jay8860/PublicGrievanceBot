@@ -23,6 +23,7 @@ export const http = {
   post: (path, body, config) => unwrap(api.post(`${V2}${path}`, body, config)),
   patch: (path, body) => unwrap(api.patch(`${V2}${path}`, body)),
   put: (path, body) => unwrap(api.put(`${V2}${path}`, body)),
+  delete: (path, config) => unwrap(api.delete(`${V2}${path}`, config)),
 };
 
 export const AuthApi = {
