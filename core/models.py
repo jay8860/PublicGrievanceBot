@@ -395,3 +395,22 @@ class OfficerRegistration(Base):
     reviewed_at = Column(DateTime, nullable=True)
 
 
+
+
+class OfficerLocation(Base):
+    """GPS base point + service radius for an officer (set when they share their
+    location during Telegram onboarding).
+
+    A separate table on purpose: ``create_all`` adds new tables to an existing
+    database automatically, while new columns on ``officers`` would need a
+    migration. When both the officer and the complaint have GPS, routing uses the
+    distance (complaint within ``radius_km`` of this point) instead of area names.
+    """
+    __tablename__ = "officer_locations"
+
+    officer_id = Column(String(32), ForeignKey("officers.id", ondelete="CASCADE"),
+                        primary_key=True)
+    lat = Column(Float, nullable=False)
+    lon = Column(Float, nullable=False)
+    radius_km = Column(Float, nullable=False, default=4.0)
+    updated_at = Column(DateTime, default=_now, onupdate=_now, nullable=False)

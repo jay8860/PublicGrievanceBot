@@ -29,8 +29,8 @@ from . import designations, geo, invites
 from .audit import log_action
 from .db import SessionLocal
 from .escalation import TELEGRAM_MAX_LEVEL
-from .models import (Department, Officer, OfficerJurisdiction, OfficerRegistration,
-                     TelegramMapping)
+from .models import (Department, Officer, OfficerJurisdiction, OfficerLocation,
+                     OfficerRegistration, TelegramMapping)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,8 @@ TEXTS = {
         "location_only": ("Please tap the <b>📍 Share my location</b> button below "
                           "(use the Telegram app on your phone)."),
         "area_button": "Entire district",
+        "area_radius": "{place} (within {km} km)",
+        "your_location": "Around your shared location",
         "pick_from_list": "Please use the buttons above.",
         "already": "This Telegram account is already linked to an officer.",
         "pending": ("Your registration is already received and is waiting for "
@@ -105,6 +107,8 @@ TEXTS = {
         "location_only": ("कृपया नीचे दिया <b>📍 मेरा लोकेशन भेजें</b> बटन दबाएँ "
                           "(फ़ोन के टेलीग्राम ऐप से)।"),
         "area_button": "पूरा ज़िला",
+        "area_radius": "{place} ({km} कि.मी. के दायरे में)",
+        "your_location": "आपके भेजे गए लोकेशन के आसपास",
         "pick_from_list": "कृपया ऊपर दिए बटनों का उपयोग करें।",
         "already": "यह टेलीग्राम खाता पहले से किसी अधिकारी से जुड़ा है।",
         "pending": ("आपका पंजीकरण प्राप्त हो चुका है और प्रशासक की स्वीकृति की "
@@ -283,8 +287,13 @@ def _finish(db, context, chat_id) -> tuple[str, bool]:
         # The link was deleted from the dashboard while this officer was mid-way.
         return text(data.get("language", "en"), "link_deleted"), False
 
-    area =(data.get("area") or "").strip()
-    jurisdiction_type = "district" if not area else data.get("area_type", "village")
+    area = (data.get("area") or "").strip()
+    has_gps = data.get("lat") is not None and data.get("lon") is not None
+    if has_gps:
+        # GPS decides coverage: a circle around the shared point (see core.geo).
+        jurisdiction_type = "radius"
+    else:
+        jurisdiction_type = "district" if not area else data.get("area_type", "village")
 
     officer = Officer(
         full_name=data.get("name", ""),
@@ -300,8 +309,13 @@ def _finish(db, context, chat_id) -> tuple[str, bool]:
     db.add(officer)
     db.flush()
 
+    if has_gps:
+        db.add(OfficerLocation(officer_id=officer.id, lat=float(data["lat"]),
+                               lon=float(data["lon"]), radius_km=geo.DEFAULT_RADIUS_KM))
     if area:
-        db.add(OfficerJurisdiction(officer_id=officer.id, scope_type=jurisdiction_type,
+        # Area name as a fallback for complaints that arrive without GPS.
+        db.add(OfficerJurisdiction(officer_id=officer.id,
+                                   scope_type=data.get("area_type") or _area_type(area),
                                    scope_value=area))
     db.add(TelegramMapping(chat_id=str(chat_id), officer_id=officer.id))
     db.add(OfficerRegistration(officer_id=officer.id,
@@ -334,8 +348,15 @@ def _finish(db, context, chat_id) -> tuple[str, bool]:
     body = text(language, key, name=officer.full_name,
                 designation=designations.label(designation, language),
                 department=department.name,
-                area=area or text(language, "area_button"))
+                area=_area_label(language, area, has_gps))
     return body, pending
+
+
+def _area_label(language, area, has_gps) -> str:
+    if not has_gps:
+        return area or text(language, "area_button")
+    km = f"{geo.DEFAULT_RADIUS_KM:g}"
+    return text(language, "area_radius", place=area or text(language, "your_location"), km=km)
 
 
 # ----------------------------------------------------------------- entry points
@@ -482,7 +503,7 @@ async def handle_location(update, context) -> bool:
         found = {}
     area = (found or {}).get("area", "").strip()
     if area.lower() == "unknown area":
-        area = ""                              # unresolved -> district-wide, admin can refine
+        area = ""                    # no name; coverage still comes from the GPS radius
 
     data["lat"], data["lon"] = lat, lon
     data["area"] = area

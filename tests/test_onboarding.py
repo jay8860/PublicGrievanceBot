@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 
 from core import designations, invites, onboarding, service
-from core.models import Officer, OfficerInviteLink, OfficerRegistration
+from core.models import Officer, OfficerInviteLink, OfficerLocation, OfficerRegistration
 from core.seed import ensure_seed
 
 
@@ -508,14 +508,18 @@ def test_full_onboarding_flow_from_link_to_officer(db, monkeypatch):
     assert asyncio.run(onboarding.handle_location(update, context)) is True
     assert looked_up == [(18.4, 81.66)]
     assert "You are registered." in update.message.replies[-1]
+    assert "Area: Ward 4 (within 4 km)" in update.message.replies[-1]
+    assert "Entire district" not in update.message.replies[-1]
     assert isinstance(update.message.markups[-1], ReplyKeyboardRemove)
 
     officer = db.query(Officer).filter(Officer.telegram_chat_id == "777").one()
     assert officer.full_name == "Sunita Sahu"                  # from Telegram profile
     assert officer.designation == "Safai Karmachari"
     assert officer.level == 1
-    assert officer.jurisdiction_type == "ward"
+    assert officer.jurisdiction_type == "radius"
     assert officer.jurisdiction_value == "Ward 4"
+    location = db.get(OfficerLocation, officer.id)
+    assert (location.lat, location.lon, location.radius_km) == (18.4, 81.66, 4.0)
     assert onboarding.STATE not in context.user_data
 
 
@@ -543,8 +547,8 @@ def test_bot_offers_only_stage_1_and_2_designations(db):
     assert context.user_data[onboarding.STATE]["designation_id"] == ""
 
 
-def test_unresolved_gps_registers_a_district_wide_officer(db, monkeypatch):
-    """Geocoder down or 'Unknown Area' -> still registered, district-wide."""
+def test_unresolved_area_name_still_registers_a_4km_gps_officer(db, monkeypatch):
+    """Geocoder down or 'Unknown Area' -> GPS radius still applies, never district."""
     import asyncio
 
     from core import geo
@@ -572,9 +576,12 @@ def test_unresolved_gps_registers_a_district_wide_officer(db, monkeypatch):
 
     officer = db.query(Officer).filter(Officer.telegram_chat_id == "777").one()
     assert officer.full_name == "Sunita"
-    assert officer.jurisdiction_type == "district"
+    assert officer.jurisdiction_type == "radius"
     assert officer.jurisdiction_value == ""
     assert officer.designation == "Sub-Engineer"
+    assert db.get(OfficerLocation, officer.id).radius_km == 4.0
+    assert "4 कि.मी." in update.message.replies[-1]
+    assert "पूरा ज़िला" not in update.message.replies[-1]
 
 
 def test_location_outside_onboarding_is_left_to_the_citizen_flow(db):

@@ -208,7 +208,8 @@ def route_new(db: Session, complaint: Complaint, **actor) -> Complaint:
     """Find the L1 officer for a brand-new complaint and assign it."""
     officer = find_officer(db, department_id=complaint.department_id, level=1,
                            ward=complaint.ward, village=complaint.village,
-                           block=complaint.block, area=complaint.area)
+                           block=complaint.block, area=complaint.area,
+                           lat=complaint.lat, lon=complaint.lon)
     return assign(db, complaint, officer, reason="initial routing", **actor)
 
 
@@ -220,7 +221,8 @@ def _escalation_target(db: Session, complaint: Complaint) -> Optional[Officer]:
     next_level = complaint.level + 1
     officer = find_officer(db, department_id=complaint.department_id, level=next_level,
                            ward=complaint.ward, village=complaint.village,
-                           block=complaint.block, area=complaint.area)
+                           block=complaint.block, area=complaint.area,
+                           lat=complaint.lat, lon=complaint.lon)
     if officer:
         return officer
     # Fall back to any active officer of that level in the department (district

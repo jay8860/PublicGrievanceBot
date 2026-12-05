@@ -30,7 +30,8 @@ from core.geo import OPEN_STATUSES
 from core.models import (Category, CitizenFeedback, Complaint, ComplaintHistory,
                          ComplaintImage, Department, DepartmentDesignation,
                          EscalationHistory, EscalationRule, InvitationCode, Officer,
-                         OfficerInviteLink, OfficerJurisdiction, OfficerRegistration)
+                         OfficerInviteLink, OfficerJurisdiction, OfficerLocation,
+                         OfficerRegistration)
 from core.security import (Principal, get_principal, hash_password,
                           require_admin, require_superadmin)
 
@@ -131,6 +132,8 @@ class OfficerPatch(BaseModel):
     reports_to_id: Optional[str] = None
     available: Optional[bool] = None
     active: Optional[bool] = None
+    # GPS coverage radius; only for officers who shared a location in Telegram.
+    radius_km: Optional[float] = Field(default=None, ge=0.5, le=50)
 
 
 class AssignIn(BaseModel):
@@ -240,8 +243,11 @@ def officer_out(db: Session, officer: Officer) -> dict:
                         Complaint.status.in_(("RESOLVED", "VERIFIED", "CLOSED"))).scalar() or 0)
     dept = db.get(Department, officer.department_id) if officer.department_id else None
     registration = db.get(OfficerRegistration, officer.id)
+    location = db.get(OfficerLocation, officer.id)
     return {
         "id": officer.id, "full_name": officer.full_name,
+        "location": ({"lat": location.lat, "lon": location.lon,
+                      "radius_km": location.radius_km} if location else None),
         "designation": officer.designation, "employee_code": officer.employee_code,
         "department_id": officer.department_id,
         "department": dept.name if dept else None,
@@ -638,8 +644,17 @@ def update_officer(officer_id: str, payload: OfficerPatch,
     changes = payload.model_dump(exclude_unset=True)
     if "department_id" in changes and changes["department_id"]:
         _dept(db, changes["department_id"])
+    radius = changes.pop("radius_km", None)
+    if radius is not None:
+        location = db.get(OfficerLocation, officer.id)
+        if location is None:
+            raise HTTPException(400, "This officer has no GPS location; the radius only "
+                                     "applies to officers who shared their location.")
+        location.radius_km = float(radius)
     for field, value in changes.items():
         setattr(officer, field, value)
+    if radius is not None:
+        changes["radius_km"] = radius
     log_action(db, "officer.update", actor_type="admin", actor_id=principal.username,
                entity="officer", entity_id=officer.id, detail=changes)
     db.commit()

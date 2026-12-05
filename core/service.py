@@ -471,7 +471,7 @@ def delete_officer(db: Session, officer: Officer, actor: str) -> dict:
       ``ON DELETE`` rules unless foreign keys are switched on.
     """
     from .geo import OPEN_STATUSES, find_officer
-    from .models import OfficerJurisdiction, OfficerRegistration
+    from .models import OfficerJurisdiction, OfficerLocation, OfficerRegistration
 
     officer_id = officer.id
     snapshot = {"full_name": officer.full_name, "designation": officer.designation,
@@ -495,7 +495,8 @@ def delete_officer(db: Session, officer: Officer, actor: str) -> dict:
             successor = find_officer(db, department_id=complaint.department_id,
                                      level=complaint.level, ward=complaint.ward,
                                      village=complaint.village, block=complaint.block,
-                                     area=complaint.area)
+                                     area=complaint.area, lat=complaint.lat,
+                                     lon=complaint.lon)
         if successor is not None and successor.department_id != complaint.department_id:
             successor = None                       # belt and braces: same department only
         escalation.assign(db, complaint, successor, actor_type="admin", actor_id=actor,
@@ -507,7 +508,8 @@ def delete_officer(db: Session, officer: Officer, actor: str) -> dict:
        .update({Complaint.assigned_officer_id: None}, synchronize_session=False))
     (db.query(Officer).filter(Officer.reports_to_id == officer_id)
        .update({Officer.reports_to_id: None}, synchronize_session=False))
-    for model in (OfficerJurisdiction, TelegramMapping, InvitationCode, OfficerRegistration):
+    for model in (OfficerJurisdiction, OfficerLocation, TelegramMapping, InvitationCode,
+                  OfficerRegistration):
         db.query(model).filter(model.officer_id == officer_id).delete(synchronize_session=False)
 
     log_action(db, "officer.delete", actor_type="admin", actor_id=actor,

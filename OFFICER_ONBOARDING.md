@@ -21,9 +21,16 @@ The officer opens the link, and the bot walks them through:
 | 5 | "You are registered" — designation, department, area. **No level.** | `officers.level` (hidden) |
 
 Nothing is typed. The **name comes from the Telegram profile** (first + last
-name, else the @username) into `officers.full_name`. If the GPS point cannot be
-resolved to an area, the officer is registered **district-wide** and an admin
-can narrow the area on the Officers page. The location button only works in the
+name, else the @username) into `officers.full_name`.
+
+**Coverage = a circle around the shared GPS point** (`officer_locations`,
+default `OFFICER_RADIUS_KM` = 4 km, editable per officer on the Officers page).
+When a complaint has GPS, only officers of the AI's department whose circle
+contains it are candidates; the **nearest** one gets it. Outside every circle
+it falls back to a district-wide officer of that department, else
+`NEEDS_REVIEW`. The area name (e.g. "Dhamtari") is only a label, plus a fallback
+for complaints without GPS, so a failed address lookup no longer makes an
+officer "Entire district". The location button only works in the
 Telegram **mobile** app; on desktop the bot keeps asking for it.
 
 ## The ladders (designation → level)

@@ -42,6 +42,7 @@ function OfficerForm({ open, initial, departments, peers, busy, onClose, onSave 
       jurisdiction_value: initial.jurisdiction_value || '',
       reports_to_id: initial.reports_to_id || '',
       available: initial.available ?? true, active: initial.active ?? true,
+      radius_km: initial.location?.radius_km ?? '',
     } : EMPTY_FORM);
     setError('');
   }, [open, initial]);
@@ -54,10 +55,19 @@ function OfficerForm({ open, initial, departments, peers, busy, onClose, onSave 
   const submit = () => {
     if (form.full_name.trim().length < 2) { setError('Full name is required'); return; }
     if (!form.department_id) { setError('Select a department'); return; }
-    setError('');
-    onSave({ ...form, level: Number(form.level),
+    const { radius_km: radiusKm, ...rest } = form;
+    const body = { ...rest, level: Number(form.level),
       reports_to_id: form.reports_to_id || null,
-      jurisdiction_value: form.jurisdiction_value.trim() });
+      jurisdiction_value: form.jurisdiction_value.trim() };
+    if (initial?.location) {
+      const radius = Number(radiusKm);
+      if (!(radius >= 0.5 && radius <= 50)) {
+        setError('Coverage radius must be between 0.5 and 50 km'); return;
+      }
+      body.radius_km = radius;
+    }
+    setError('');
+    onSave(body);
   };
 
   return (
@@ -134,8 +144,16 @@ function OfficerForm({ open, initial, departments, peers, busy, onClose, onSave 
             <Select value={form.jurisdiction_type}
               onChange={(e) => set({ jurisdiction_type: e.target.value })}>
               {SCOPES.map((scope) => <option key={scope} value={scope}>{scope}</option>)}
+              {form.jurisdiction_type === 'radius' && <option value="radius">GPS radius</option>}
             </Select>
           </Field>
+          {initial?.location && (
+            <Field label="Coverage radius (km)"
+              hint="Complaints within this distance of the officer's shared GPS location reach them.">
+              <Input type="number" min="0.5" max="50" step="0.5" value={form.radius_km}
+                onChange={(e) => set({ radius_km: e.target.value })} />
+            </Field>
+          )}
           <Field label="Jurisdiction value" hint="Ward / block / village name, or 'District' for L3–L4.">
             <Input value={form.jurisdiction_value}
               onChange={(e) => set({ jurisdiction_value: e.target.value })}
@@ -169,6 +187,14 @@ function telegramStatus(officer) {
   if (officer.telegram_connected) return 'connected';
   if (officer.telegram_linked_at) return 'revoked';
   return 'none';
+}
+
+// "📍 Kurud · 4 km" for GPS officers, otherwise the jurisdiction name/type.
+function jurisdictionText(officer) {
+  if (officer.location) {
+    return `📍 ${officer.jurisdiction_value || 'GPS location'} · ${officer.location.radius_km} km`;
+  }
+  return officer.jurisdiction_value || officer.jurisdiction_type;
 }
 
 // Date -> value for <input type="datetime-local"> in the browser's own timezone.
@@ -634,7 +660,7 @@ export default function Officers({ onNavigate }) {
               { key: 'jurisdiction', label: 'Jurisdiction',
                 render: (row) => (
                   <span className="text-[11px] text-slate-600">
-                    {row.jurisdiction_value || row.jurisdiction_type}
+                    {jurisdictionText(row)}
                   </span>
                 ) },
               { key: 'telegram', label: 'Telegram',
@@ -769,7 +795,7 @@ export default function Officers({ onNavigate }) {
                                 {officer.full_name}
                               </p>
                               <p className="text-[10px] text-slate-500">
-                                {officer.jurisdiction_value || officer.jurisdiction_type}
+                                {jurisdictionText(officer)}
                                 {' · '}{officer.open_complaints} pending
                               </p>
                               <div className="mt-1">
