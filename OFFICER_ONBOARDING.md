@@ -84,6 +84,39 @@ pick one department for a village report. True ward-vs-GP boundary detection
 needs a map layer that the district has not supplied yet — until then the vision
 model's label decides, and an unmatched report goes to `NEEDS_REVIEW`.
 
+## Telegram carries L1 and L2 only (every department)
+
+Stage 3 and 4 (AE/EE, Collector, CMO, CEO Zila Panchayat) are **dashboard-only**.
+Set by `TELEGRAM_MAX_OFFICER_LEVEL` (default `2`) in `core/escalation.py`, so it
+is one rule for all departments — not something to configure per department.
+
+What still happens above L2:
+
+* the ticket **keeps escalating in the database** — level, deadline, history and
+  assignment all move, so Escalation Centre / Complaints show it at L3 or L4;
+* the **citizen** is still told "sent to a senior officer";
+* one message goes to `DEFAULT_OFFICER_CHAT_ID` (the admin chat):
+  `📋 GRV-… reached stage 3 (Name — Designation). Telegram delivery stops at stage 2; please handle it in the dashboard.`
+* **no** message goes to the L3/L4 officer, so those officers do not need a
+  Telegram chat id at all.
+
+Suppressed automatically (single choke point, `escalation.notify_officer`):
+
+| Situation | Stage 1–2 | Stage 3–4 |
+|---|---|---|
+| New complaint routed (L1) | Telegram | — |
+| Automatic escalation (TAT expiry) | Telegram | admin ping only |
+| Manual assignment from the dashboard | Telegram | nothing |
+| TAT reminder | Telegram | nothing |
+| "Stage 4 review overdue" alert | Telegram | admin ping only |
+
+An officer registering for an L3/L4 post is told plainly:
+*"Tickets at your stage are handled in the district dashboard, not in this chat."*
+(English and Hindi), both at registration and at approval.
+
+To change the cut-off, set `TELEGRAM_MAX_OFFICER_LEVEL` and restart the API **and**
+the bot (it is read at import time so both processes agree).
+
 ## If the bot looks dead
 
 `start.sh` launches `python bot.py &` next to uvicorn, so **a crashed bot does not

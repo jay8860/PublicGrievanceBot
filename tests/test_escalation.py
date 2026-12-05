@@ -151,3 +151,89 @@ def test_manual_assignment_leaves_needs_review(db):
     assert history[0].automatic is True
     assert history[0].from_level == 1 and history[0].to_level == 2
     assert complaint.escalation_count == 1
+
+
+# ------------------------------- Telegram carries L1/L2 only (all departments)
+def _record_sends(monkeypatch):
+    """Capture every notification instead of calling Telegram."""
+    sent = []
+
+    def fake_send(db, **kwargs):
+        sent.append(kwargs)
+        return True
+
+    monkeypatch.setattr(escalation.notify, "send", fake_send)
+    return sent
+
+
+def test_telegram_carries_only_l1_and_l2(db):
+    _, officers = _pwd_with_l1_to_l4(db)
+
+    assert escalation.TELEGRAM_MAX_LEVEL == 2
+    assert escalation.telegram_carries(officers[0]) is True
+    assert escalation.telegram_carries(officers[1]) is True
+    assert escalation.telegram_carries(officers[2]) is False
+    assert escalation.telegram_carries(officers[3]) is False
+
+
+def test_escalation_above_l2_moves_the_ticket_but_does_not_text_the_officer(db, monkeypatch):
+    _, officers = _pwd_with_l1_to_l4(db)
+    monkeypatch.setenv("DEFAULT_OFFICER_CHAT_ID", "555000")
+    sent = _record_sends(monkeypatch)
+    complaint = _new_complaint(db)
+
+    # L1 -> L2: the L2 officer does get a Telegram message.
+    db.refresh(complaint)
+    escalation.run_once(db, now=complaint.escalation_due_at + timedelta(minutes=1))
+    db.refresh(complaint)
+    assert complaint.level == 2
+    assert any(str(call.get("chat_id")) == "9002" for call in sent)
+
+    # L2 -> L3: ticket moves in the database, officer is NOT messaged.
+    sent.clear()
+    escalation.run_once(db, now=complaint.escalation_due_at + timedelta(minutes=1))
+    db.refresh(complaint)
+    assert complaint.level == 3
+    assert complaint.assigned_officer_id == officers[2].id      # dashboard shows it
+    assert not any(str(call.get("chat_id")) == "9003" for call in sent)
+    assert any(call.get("kind") == "escalated_dashboard_only" for call in sent)
+    assert any(str(call.get("chat_id")) == "citizen-1" for call in sent)
+
+    # L3 -> L4: same rule.
+    sent.clear()
+    escalation.run_once(db, now=complaint.escalation_due_at + timedelta(minutes=1))
+    db.refresh(complaint)
+    assert complaint.level == 4
+    assert not any(str(call.get("chat_id")) == "9004" for call in sent)
+
+
+def test_manual_assignment_to_l3_l4_is_dashboard_only(db, monkeypatch):
+    _, officers = _pwd_with_l1_to_l4(db)
+    sent = _record_sends(monkeypatch)
+    complaint = _new_complaint(db)
+
+    sent.clear()
+    escalation.assign(db, complaint, officers[2], actor_type="admin", actor_id="boss",
+                      reason="handled by the collector office")
+    db.refresh(complaint)
+
+    assert complaint.level == 3
+    assert complaint.assigned_officer_id == officers[2].id
+    assert not any(str(call.get("chat_id")) == "9003" for call in sent)
+    assert any(str(call.get("chat_id")) == "citizen-1" for call in sent)
+
+
+def test_reminder_is_not_sent_to_l3_officer(db, monkeypatch):
+    _, officers = _pwd_with_l1_to_l4(db)
+    sent = _record_sends(monkeypatch)
+    complaint = _new_complaint(db)
+
+    escalation.assign(db, complaint, officers[2], actor_type="admin", actor_id="boss")
+    complaint.reminder_sent_at = None
+    db.commit()
+
+    sent.clear()
+    escalation._remind(db, complaint, escalation.get_rule(db, complaint.department_id, None),
+                       complaint.escalation_due_at + timedelta(minutes=1))
+    assert not any(call.get("kind") == "reminder" for call in sent)
+

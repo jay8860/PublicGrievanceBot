@@ -139,6 +139,7 @@ def test_senior_post_lands_as_pending(db):
     assert pending is True
     assert officer.active is False               # nothing assigned until approved
     assert "approval" in body
+    assert "dashboard" in body                   # told tickets are not in this chat
     assert "Level" not in body and "L4" not in body
 
 

@@ -22,6 +22,7 @@ from datetime import datetime
 from . import designations, invites
 from .audit import log_action
 from .db import SessionLocal
+from .escalation import TELEGRAM_MAX_LEVEL
 from .models import (Department, Officer, OfficerJurisdiction, OfficerRegistration,
                      TelegramMapping)
 
@@ -71,6 +72,17 @@ TEXTS = {
                          "Area: {area}\n\n"
                          "Your account is waiting for administrator approval. "
                          "You will get a message here once it is approved."),
+        "done_dashboard": ("<b>You are registered.</b>\n\n{name}\n{designation} · {department}\n"
+                           "Area: {area}\n\n"
+                           "Tickets at your stage are handled in the district dashboard, "
+                           "not in this chat. You do not need to do anything here."),
+        "done_pending_dashboard": ("<b>Registration received.</b>\n\n{name}\n{designation} · "
+                                   "{department}\nArea: {area}\n\n"
+                                   "Your account is waiting for administrator approval. "
+                                   "Tickets at your stage are handled in the district "
+                                   "dashboard, not in this chat."),
+        "approved_dashboard": ("<b>Your account is approved.</b>\nTickets at your stage are "
+                               "handled in the district dashboard."),
     },
     "hi": {
         "language": "<b>स्वागत है।</b>\nकृपया अपनी भाषा चुनें।",
@@ -97,6 +109,17 @@ TEXTS = {
                          "क्षेत्र: {area}\n\n"
                          "आपका खाता प्रशासक की स्वीकृति की प्रतीक्षा में है। "
                          "स्वीकृति के बाद यहाँ संदेश आएगा।"),
+        "done_dashboard": ("<b>आपका पंजीकरण हो गया।</b>\n\n{name}\n{designation} · {department}\n"
+                           "क्षेत्र: {area}\n\n"
+                           "आपके स्तर की शिकायतें ज़िला डैशबोर्ड पर देखी जाती हैं, "
+                           "इस चैट में नहीं। यहाँ आपको कुछ करने की आवश्यकता नहीं है।"),
+        "done_pending_dashboard": ("<b>पंजीकरण प्राप्त हुआ।</b>\n\n{name}\n{designation} · "
+                                   "{department}\nक्षेत्र: {area}\n\n"
+                                   "आपका खाता प्रशासक की स्वीकृति की प्रतीक्षा में है। "
+                                   "आपके स्तर की शिकायतें ज़िला डैशबोर्ड पर देखी जाती हैं, "
+                                   "इस चैट में नहीं।"),
+        "approved_dashboard": ("<b>आपका खाता स्वीकृत हो गया है।</b>\nआपके स्तर की शिकायतें "
+                               "ज़िला डैशबोर्ड पर देखी जाती हैं।"),
     },
 }
 
@@ -248,7 +271,16 @@ def _finish(db, context, chat_id) -> tuple[str, bool]:
     db.commit()
 
     language = data.get("language", "en")
-    key = "done_pending" if pending else "done_active"
+    if pending and designation.level > TELEGRAM_MAX_LEVEL:
+        key = "done_pending_dashboard"
+    elif pending:
+        key = "done_pending"
+    elif designation.level > TELEGRAM_MAX_LEVEL:
+        # L3/L4 never receive tickets in Telegram - say so instead of promising
+        # assignments that will never arrive here.
+        key = "done_dashboard"
+    else:
+        key = "done_active"
     body = text(language, key, name=officer.full_name,
                 designation=designations.label(designation, language),
                 department=department.name,

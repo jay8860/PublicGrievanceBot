@@ -17,6 +17,8 @@ from typing import Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from config import get_env
+
 from . import notify
 from .audit import log_action
 from .geo import OPEN_STATUSES, find_officer
@@ -26,6 +28,12 @@ from .models import (Category, Complaint, ComplaintHistory, Department,
 logger = logging.getLogger(__name__)
 
 MAX_LEVEL = 4
+
+#: Telegram only carries L1/L2 work. Anything above is handled by hand in the
+#: dashboard, so no message is pushed to those officers (and none of their chat
+#: IDs need to exist). Applies to every department - it is a level rule, not a
+#: per-department setting.
+TELEGRAM_MAX_LEVEL = int(get_env("TELEGRAM_MAX_OFFICER_LEVEL", "2"))
 
 
 # ------------------------------------------------------------------- utilities
@@ -90,13 +98,38 @@ def dept_category_names(db: Session, complaint: Complaint):
     return (dept.name if dept else ""), (cat.name if cat else "")
 
 
+def telegram_carries(officer: Officer) -> bool:
+    """True when this officer's level is handled over Telegram (L1/L2)."""
+    return int(officer.level or 1) <= TELEGRAM_MAX_LEVEL
+
+
 def notify_officer(db: Session, complaint: Complaint, officer: Officer, text: str,
                    kind: str, dedupe_key: str, buttons: Optional[list] = None) -> bool:
+    """Send to an officer - but only L1/L2. Higher stages stay in the dashboard."""
+    if not telegram_carries(officer):
+        logger.info("Telegram skipped for %s: %s is stage %s (Telegram carries 1-%s)",
+                    complaint.ticket_ref, officer.full_name, officer.level,
+                    TELEGRAM_MAX_LEVEL)
+        return False
     return notify.send(db, chat_id=officer.telegram_chat_id, text=text, kind=kind,
                        complaint_id=complaint.id,
                        buttons=buttons if buttons is not None else notify.officer_buttons(
                            complaint.id, allow_escalate=officer.level < MAX_LEVEL),
                        dedupe_key=dedupe_key)
+
+
+def notify_admin_handoff(db: Session, complaint: Complaint, officer: Officer,
+                         stage: int) -> None:
+    """Tell the dashboard watchers that a ticket moved to dashboard-only stages."""
+    chat_id = get_env("DEFAULT_OFFICER_CHAT_ID")
+    notify.send(db, chat_id=chat_id, kind="escalated_dashboard_only",
+                complaint_id=complaint.id,
+                text=(f"📋 <b>{complaint.ticket_ref}</b> reached stage {stage} "
+                      f"({officer.full_name}"
+                      f"{(' — ' + officer.designation) if officer.designation else ''}).\n"
+                      "Telegram delivery stops at stage "
+                      f"{TELEGRAM_MAX_LEVEL}; please handle it in the dashboard."),
+                dedupe_key=f"esc_dash:{complaint.id}:{stage}")
 
 
 def notify_citizen(db: Session, complaint: Complaint, headline: str, kind: str,
@@ -231,16 +264,19 @@ def _escalate(db: Session, complaint: Complaint, rule: EscalationRule, now: date
 
     dept_name, cat_name = dept_category_names(db, complaint)
     if target:
-        notify_officer(db, complaint, target,
-                       notify.escalation_message(complaint, target, reason, dept_name, cat_name),
-                       "escalated", f"esc_msg:{complaint.id}:{to_level}")
+        if telegram_carries(target):
+            notify_officer(db, complaint, target,
+                           notify.escalation_message(complaint, target, reason, dept_name, cat_name),
+                           "escalated", f"esc_msg:{complaint.id}:{to_level}")
+        else:
+            # Stage 3+ is dashboard-only: no Telegram to that officer.
+            notify_admin_handoff(db, complaint, target, to_level)
         notify_citizen(db, complaint,
                        "⬆️ <b>Your complaint has been sent to a senior officer.</b>",
                        "citizen_escalated", f"cit_esc:{complaint.id}:{to_level}")
     else:
         # No officer at the next level: alert the fallback admin and park the
         # complaint for review instead of silently losing it.
-        from config import get_env
         complaint.status = "NEEDS_REVIEW"
         notify.send(db, chat_id=get_env("DEFAULT_OFFICER_CHAT_ID"),
                     kind="escalation_unrouted", complaint_id=complaint.id,
@@ -297,10 +333,18 @@ def run_once(db: Session, now: Optional[datetime] = None) -> dict:
                     # Final level: alert once, never auto-close.
                     officer = (db.get(Officer, complaint.assigned_officer_id)
                                if complaint.assigned_officer_id else None)
-                    if officer:
+                    if officer and telegram_carries(officer):
                         notify_officer(db, complaint, officer,
                                        f"🚨 <b>L4 review overdue</b> for {complaint.ticket_ref}",
                                        "l4_overdue", f"l4_overdue:{complaint.id}")
+                    elif officer:
+                        # Stage 4 has no Telegram presence - tell the dashboard side.
+                        notify.send(db, chat_id=get_env("DEFAULT_OFFICER_CHAT_ID"),
+                                    kind="l4_overdue", complaint_id=complaint.id,
+                                    text=(f"🚨 <b>Stage {MAX_LEVEL} review overdue</b> for "
+                                          f"{complaint.ticket_ref} ({officer.full_name}). "
+                                          "Please handle it in the dashboard."),
+                                    dedupe_key=f"l4_overdue:{complaint.id}")
                     complaint.escalation_due_at = None
                     db.commit()
                 elif _escalate(db, complaint, rule, now):

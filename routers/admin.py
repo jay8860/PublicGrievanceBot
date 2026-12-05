@@ -650,8 +650,9 @@ def approve_officer(officer_id: str, db: Session = Depends(get_session),
     if officer.telegram_chat_id:
         from core import notify, onboarding
         language = registration.language if registration and registration.language else "en"
+        key = "approved" if officer.level <= escalation.TELEGRAM_MAX_LEVEL else "approved_dashboard"
         notify.send(db, chat_id=officer.telegram_chat_id,
-                    text=onboarding.text(language, "approved"),
+                    text=onboarding.text(language, key),
                     kind="officer_approved", dedupe_key=f"approved:{officer.id}")
     return officer_out(db, officer)
 
