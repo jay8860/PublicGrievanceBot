@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 
 from core import designations, invites, onboarding, service
-from core.models import Officer, OfficerRegistration
+from core.models import Officer, OfficerInviteLink, OfficerRegistration
 from core.seed import ensure_seed
 
 
@@ -197,6 +197,99 @@ def test_api_mints_links_for_superadmin_only(db, monkeypatch):
                               headers=boss).json()
         assert revoked["revoked"] is True
         assert revoked["usable"] is False
+
+
+def test_api_edits_a_link_and_changes_its_expiry(db):
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+
+    import api
+    from core.security import create_token
+
+    depts = ensure_seed(db)
+    boss = {"Authorization": f"Bearer {create_token('root', role='superadmin')}"}
+    plain = {"Authorization": f"Bearer {create_token('admin', role='admin')}"}
+
+    with TestClient(api.app) as client:
+        created = client.post("/api/v2/officer-links", headers=boss,
+                              json={"department_id": depts["PWD"].id, "ttl_hours": 24,
+                                    "max_uses": 3, "label": "PWD"}).json()
+        url = f"/api/v2/officer-links/{created['id']}"
+        assert client.patch(url, headers=plain, json={"label": "x"}).status_code == 403
+
+        new_expiry = datetime.now(timezone.utc) + timedelta(days=10)
+        edited = client.patch(url, headers=boss, json={
+            "label": "SBM drive", "department_id": depts["SBM"].id, "max_uses": 20,
+            "expires_at": new_expiry.isoformat()}).json()
+        assert edited["token"] == created["token"]            # same link keeps working
+        assert edited["label"] == "SBM drive"
+        assert edited["department"] == depts["SBM"].name
+        assert edited["max_uses"] == 20
+        stored = datetime.fromisoformat(edited["expires_at"].replace("Z", ""))
+        assert abs((stored - new_expiry.replace(tzinfo=None)).total_seconds()) < 2
+
+        # district-wide, then bad expiry values are refused
+        assert client.patch(url, headers=boss, json={"department_id": ""}).json()[
+            "department"] == "Any department"
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        assert client.patch(url, headers=boss, json={"expires_at": past}).status_code == 400
+        far = (datetime.now(timezone.utc) + timedelta(days=200)).isoformat()
+        assert client.patch(url, headers=boss, json={"expires_at": far}).status_code == 400
+
+        # an expired link can be brought back by moving the date
+        link = db.get(OfficerInviteLink, created["id"])
+        link.expires_at = datetime.utcnow() - timedelta(days=1)
+        db.commit()
+        assert invites.resolve(db, f"inv_{created['token']}")[1]
+        soon = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+        assert client.patch(url, headers=boss, json={"expires_at": soon}).json()["usable"]
+        db.expire_all()
+        assert invites.resolve(db, f"inv_{created['token']}")[1] == ""
+
+        # a revoked link stays revoked
+        client.post(f"{url}/revoke", headers=boss)
+        assert client.patch(url, headers=boss, json={"expires_at": soon}).status_code == 400
+
+
+def test_api_deletes_a_link_and_keeps_registered_officers(db):
+    from fastapi.testclient import TestClient
+
+    import api
+    from core.security import create_token
+
+    depts = ensure_seed(db)
+    boss = {"Authorization": f"Bearer {create_token('root', role='superadmin')}"}
+    plain = {"Authorization": f"Bearer {create_token('admin', role='admin')}"}
+
+    link = invites.create(db, created_by="admin", department_id=depts["PWD"].id)
+    link_id, token = link.id, link.token
+    row = next(item for item in designations.for_department(db, depts["PWD"].id)
+               if item.level == 1)
+    ctx = Ctx({"department_id": depts["PWD"].id, "designation_id": row.id,
+               "language": "en", "name": "Anil Sahu", "area": "", "link_id": link_id})
+    onboarding._finish(db, ctx, "555")
+    officer = db.query(Officer).filter(Officer.telegram_chat_id == "555").one()
+
+    with TestClient(api.app) as client:
+        url = f"/api/v2/officer-links/{link_id}"
+        assert client.delete(url, headers=plain).status_code == 403
+        assert client.delete(url, headers=boss).json()["deleted"] is True
+        assert client.delete(url, headers=boss).status_code == 404
+        listing = client.get("/api/v2/officer-links", headers=boss).json()
+        assert all(item["id"] != link_id for item in listing["items"])
+
+    db.expire_all()
+    assert db.get(Officer, officer.id) is not None                 # officer untouched
+    assert db.get(OfficerRegistration, officer.id).link_id is None
+    assert invites.resolve(db, f"inv_{token}")[1]                  # link no longer works
+
+    # someone half-way through registering cannot finish on a deleted link
+    ctx = Ctx({"department_id": depts["PWD"].id, "designation_id": row.id,
+               "language": "en", "name": "Late Comer", "area": "", "link_id": link_id})
+    body, _ = onboarding._finish(db, ctx, "556")
+    assert "removed" in body
+    assert db.query(Officer).filter(Officer.telegram_chat_id == "556").count() == 0
 
 
 def test_api_lists_designations_and_edits_a_level(db):

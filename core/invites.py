@@ -14,7 +14,7 @@ Deep link format understood by Telegram::
 """
 import logging
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
@@ -104,6 +104,54 @@ def consume(db: Session, link: OfficerInviteLink, chat_id) -> None:
     db.commit()
 
 
+MAX_EXPIRY_DAYS = 90
+_UNSET = object()
+
+
+def update(db: Session, link: OfficerInviteLink, actor: str, *, label=_UNSET,
+           department_id=_UNSET, max_uses=_UNSET, expires_at=_UNSET) -> OfficerInviteLink:
+    """Edit a link in place (same token, so the URL already sent keeps working).
+
+    Raises ``ValueError`` with a user-facing message on bad input. A revoked link
+    stays revoked: editing is not a way to bring it back.
+    """
+    if link.revoked_at:
+        raise ValueError("This link was revoked and cannot be edited. Create a new link.")
+
+    changes = {}
+    if label is not _UNSET:
+        link.label = (label or "")[:120]
+        changes["label"] = link.label
+    if department_id is not _UNSET:
+        link.department_id = department_id or None
+        changes["department_id"] = link.department_id
+    if max_uses is not _UNSET and max_uses is not None:
+        uses = int(max_uses)
+        used = int(link.uses or 0)
+        if uses < max(1, used):
+            raise ValueError(f"This link has already been used {used} time(s); "
+                             f"the limit cannot be lower than that.")
+        link.max_uses = uses
+        changes["max_uses"] = uses
+    if expires_at is not _UNSET and expires_at is not None:
+        when = expires_at
+        if when.tzinfo is not None:                       # store naive UTC like the rest
+            when = when.astimezone(timezone.utc).replace(tzinfo=None)
+        now = datetime.utcnow()
+        if when <= now:
+            raise ValueError("The expiry date must be in the future.")
+        if when > now + timedelta(days=MAX_EXPIRY_DAYS):
+            raise ValueError(f"The expiry date can be at most {MAX_EXPIRY_DAYS} days from now.")
+        link.expires_at = when
+        changes["expires_at"] = when.isoformat() + "Z"
+
+    if changes:
+        log_action(db, "officer_link.update", actor_type="admin", actor_id=actor,
+                   entity="officer_invite_link", entity_id=link.id, detail=changes)
+    db.commit()
+    return link
+
+
 def revoke(db: Session, link: OfficerInviteLink, actor: str) -> OfficerInviteLink:
     link.revoked_at = datetime.utcnow()
     log_action(db, "officer_link.revoke", actor_type="admin", actor_id=actor,
@@ -111,6 +159,23 @@ def revoke(db: Session, link: OfficerInviteLink, actor: str) -> OfficerInviteLin
                detail={"label": link.label, "uses": link.uses})
     db.commit()
     return link
+
+
+def delete(db: Session, link: OfficerInviteLink, actor: str) -> None:
+    """Remove a link for good. Officers who registered through it are untouched;
+    their registration just stops pointing at the link. The audit log keeps the
+    record of who created, used and deleted it."""
+    from .models import OfficerRegistration
+
+    (db.query(OfficerRegistration)
+       .filter(OfficerRegistration.link_id == link.id)
+       .update({OfficerRegistration.link_id: None}, synchronize_session=False))
+    log_action(db, "officer_link.delete", actor_type="admin", actor_id=actor,
+               entity="officer_invite_link", entity_id=link.id,
+               detail={"label": link.label, "uses": link.uses, "max_uses": link.max_uses,
+                       "department_id": link.department_id})
+    db.delete(link)
+    db.commit()
 
 
 def out(link: OfficerInviteLink, db: Optional[Session] = None) -> dict:

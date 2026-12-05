@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, KeyRound, Link2, Pencil, Plus, RefreshCcw, ShieldOff, UserCheck, UserX } from 'lucide-react';
+import { Copy, KeyRound, Link2, Pencil, Plus, RefreshCcw, ShieldOff, Trash2, UserCheck, UserX } from 'lucide-react';
 import DataTable from '../components/DataTable';
 import { Button, Field, Input, SearchInput, Select } from '../components/controls';
 import { ConfirmDialog, Modal } from '../components/overlays';
@@ -171,12 +171,82 @@ function telegramStatus(officer) {
   return 'none';
 }
 
+// Date -> value for <input type="datetime-local"> in the browser's own timezone.
+function toLocalInput(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function InviteLinkModal({ open, departments, onClose }) {
   const toast = useToast();
   const links = useFetch(() => LinkApi.list(), [open]);
   const [form, setForm] = useState({ department_id: '', label: '', ttl_hours: 72, max_uses: 10 });
   const [created, setCreated] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);   // row asking "are you sure?"
+  const [removing, setRemoving] = useState(false);
+
+  const removeLink = async (id) => {
+    setRemoving(true);
+    try {
+      await LinkApi.remove(id);
+      setDeletingId(null);
+      if (editing?.id === id) setEditing(null);
+      if (created?.id === id) setCreated(null);
+      links.reload();
+      toast.push('Link deleted', 'success');
+    } catch (err) {
+      toast.push(apiErrorMessage(err), 'error');
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  const startEdit = (link) => {
+    setEditing({
+      id: link.id,
+      label: link.label || '',
+      department_id: link.department_id || '',
+      max_uses: link.max_uses,
+      uses: link.uses,
+      expires: toLocalInput(new Date(link.expires_at)),
+    });
+  };
+
+  const extendBy = (days) => {
+    setEditing((current) => ({
+      ...current,
+      expires: toLocalInput(new Date(Date.now() + days * 24 * 60 * 60 * 1000)),
+    }));
+  };
+
+  const saveEdit = async () => {
+    const when = new Date(editing.expires);
+    if (!editing.expires || Number.isNaN(when.getTime())) {
+      toast.push('Pick a valid expiry date and time', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      await LinkApi.update(editing.id, {
+        label: editing.label,
+        department_id: editing.department_id || null,
+        max_uses: Number(editing.max_uses),
+        expires_at: when.toISOString(),
+      });
+      setEditing(null);
+      setCreated(null);
+      links.reload();
+      toast.push('Link updated', 'success');
+    } catch (err) {
+      toast.push(apiErrorMessage(err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const create = async () => {
     setBusy(true);
@@ -276,6 +346,52 @@ function InviteLinkModal({ open, departments, onClose }) {
           </div>
         )}
 
+        {editing && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-3">
+            <p className="text-xs font-semibold text-slate-800">
+              Edit link · the URL stays the same
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="Label">
+                <Input value={editing.label}
+                  onChange={(e) => setEditing({ ...editing, label: e.target.value })} />
+              </Field>
+              <Field label="Department">
+                <Select value={editing.department_id}
+                  onChange={(e) => setEditing({ ...editing, department_id: e.target.value })}>
+                  <option value="">Any department</option>
+                  {departments.map((dept) => (
+                    <option key={dept.id} value={dept.id}>{dept.name}</option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="How many officers can use it"
+                hint={`Already used ${editing.uses} time(s).`}>
+                <Input type="number" min={Math.max(1, editing.uses)} max="500"
+                  value={editing.max_uses}
+                  onChange={(e) => setEditing({ ...editing, max_uses: e.target.value })} />
+              </Field>
+              <Field label="Expires on" hint="Your local time. At most 90 days ahead.">
+                <Input type="datetime-local" value={editing.expires}
+                  min={toLocalInput(new Date())}
+                  onChange={(e) => setEditing({ ...editing, expires: e.target.value })} />
+              </Field>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-slate-600">Set expiry to:</span>
+              {[[1, '1 day'], [3, '3 days'], [7, '7 days'], [30, '30 days']].map(([days, text]) => (
+                <Button key={days} size="sm" variant="secondary" onClick={() => extendBy(days)}>
+                  {text} from now
+                </Button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <Button loading={saving} onClick={saveEdit}>Save changes</Button>
+              <Button variant="secondary" onClick={() => setEditing(null)}>Cancel</Button>
+            </div>
+          </div>
+        )}
+
         <div>
           <p className="mb-2 text-xs font-semibold text-slate-700">Links</p>
           <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">
@@ -292,6 +408,8 @@ function InviteLinkModal({ open, departments, onClose }) {
                   <p className="text-[10px] text-slate-500">
                     {link.department} · {link.remaining}/{link.max_uses} left
                     {link.revoked ? ' · revoked' : link.expired ? ' · expired' : ''}
+                    {!link.revoked && ` · ${link.expired ? 'expired' : 'expires'} `
+                      + new Date(link.expires_at).toLocaleString('en-IN')}
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -300,12 +418,36 @@ function InviteLinkModal({ open, departments, onClose }) {
                     <Copy size={13} />
                   </button>
                   {!link.revoked && (
+                    <button title="Edit link / change expiry" onClick={() => startEdit(link)}
+                      className="rounded p-1.5 text-slate-600 hover:bg-slate-100">
+                      <Pencil size={13} />
+                    </button>
+                  )}
+                  {!link.revoked && (
                     <button title="Revoke link" onClick={() => revoke(link.id)}
                       className="rounded p-1.5 text-red-600 hover:bg-red-50">
                       <ShieldOff size={13} />
                     </button>
                   )}
+                  <button title="Delete link" onClick={() => setDeletingId(link.id)}
+                    className="rounded p-1.5 text-red-600 hover:bg-red-50">
+                    <Trash2 size={13} />
+                  </button>
                 </div>
+                {deletingId === link.id && (
+                  <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-md bg-red-50 px-2 py-1.5">
+                    <p className="text-[11px] text-red-700">
+                      Delete this link? It will stop working immediately.
+                      Officers already registered through it are not affected.
+                    </p>
+                    <div className="flex gap-1.5">
+                      <Button size="sm" variant="danger" loading={removing}
+                        onClick={() => removeLink(link.id)}>Delete</Button>
+                      <Button size="sm" variant="secondary" disabled={removing}
+                        onClick={() => setDeletingId(null)}>Cancel</Button>
+                    </div>
+                  </div>
+                )}
               </li>
             ))}
           </ul>

@@ -64,6 +64,8 @@ TEXTS = {
         "expired": ("This registration session has expired (the bot restarted). "
                     "Please open your invitation link again."),
         "cancelled": "Registration cancelled. Open your invitation link again to restart.",
+        "link_deleted": ("This invitation link was removed by the district office. "
+                         "Please ask them for a new link."),
         "no_designations": "No posts are configured for this department yet. "
                            "Please contact the district office.",
         "done_active": ("<b>You are registered.</b>\n\n{name}\n{designation} · {department}\n"
@@ -104,6 +106,8 @@ TEXTS = {
         "expired": ("यह पंजीकरण सत्र समाप्त हो गया है (बॉट फिर से चालू हुआ)। "
                     "कृपया अपना आमंत्रण लिंक दोबारा खोलें।"),
         "cancelled": "पंजीकरण रद्द किया गया। दोबारा शुरू करने के लिए अपना लिंक खोलें।",
+        "link_deleted": ("यह आमंत्रण लिंक ज़िला कार्यालय द्वारा हटा दिया गया है। "
+                         "कृपया उनसे नया लिंक माँगें।"),
         "no_designations": "इस विभाग के पद अभी तय नहीं हैं। कृपया ज़िला कार्यालय से संपर्क करें।",
         "done_active": ("<b>आपका पंजीकरण हो गया।</b>\n\n{name}\n{designation} · {department}\n"
                         "क्षेत्र: {area}\n\n"
@@ -243,8 +247,11 @@ def _finish(db, context, chat_id) -> tuple[str, bool]:
 
     pending = designations.needs_approval(designation.level)
     link = db.get(invites.OfficerInviteLink, data.get("link_id")) if data.get("link_id") else None
+    if data.get("link_id") and link is None:
+        # The link was deleted from the dashboard while this officer was mid-way.
+        return text(data.get("language", "en"), "link_deleted"), False
 
-    area = (data.get("area") or "").strip()
+    area =(data.get("area") or "").strip()
     jurisdiction_type = "district" if not area else data.get("area_type", "village")
 
     officer = Officer(

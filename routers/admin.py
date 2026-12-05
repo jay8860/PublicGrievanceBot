@@ -110,6 +110,14 @@ class OfficerLinkIn(BaseModel):
     max_uses: int = Field(default=10, ge=1, le=500)
 
 
+class OfficerLinkPatch(BaseModel):
+    """Only the fields sent are changed. ``department_id`` empty -> district-wide."""
+    label: Optional[str] = None
+    department_id: Optional[str] = None
+    max_uses: Optional[int] = Field(default=None, ge=1, le=500)
+    expires_at: Optional[datetime] = None
+
+
 class OfficerPatch(BaseModel):
     full_name: Optional[str] = None
     designation: Optional[str] = None
@@ -527,6 +535,36 @@ def create_officer_link(payload: OfficerLinkIn, db: Session = Depends(get_sessio
         body["note"] = ("Set TELEGRAM_BOT_USERNAME to get a clickable t.me link; "
                         "until then only the token is shown.")
     return body
+
+
+@router.patch("/officer-links/{link_id}")
+def update_officer_link(link_id: str, payload: OfficerLinkPatch,
+                        db: Session = Depends(get_session),
+                        principal: Principal = Depends(require_superadmin)):
+    """Edit label / department / use limit / expiry. The URL stays the same."""
+    link = db.get(OfficerInviteLink, link_id)
+    if not link:
+        raise HTTPException(404, "Link not found")
+    changes = payload.model_dump(exclude_unset=True)
+    if changes.get("department_id"):
+        _dept(db, changes["department_id"])
+    try:
+        invites.update(db, link, principal.username, **changes)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc))
+    return invites.out(link, db)
+
+
+@router.delete("/officer-links/{link_id}")
+def delete_officer_link(link_id: str, db: Session = Depends(get_session),
+                        principal: Principal = Depends(require_superadmin)):
+    """Remove a link from the list. Registered officers are not affected."""
+    link = db.get(OfficerInviteLink, link_id)
+    if not link:
+        raise HTTPException(404, "Link not found")
+    invites.delete(db, link, principal.username)
+    return {"deleted": True, "id": link_id}
 
 
 @router.post("/officer-links/{link_id}/revoke")

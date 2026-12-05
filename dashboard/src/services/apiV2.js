@@ -77,6 +77,8 @@ export const DesignationApi = {
 export const LinkApi = {
   list: () => http.get('/officer-links'),
   create: (body) => http.post('/officer-links', body),
+  update: (id, body) => http.patch(`/officer-links/${id}`, body),
+  remove: (id) => http.delete(`/officer-links/${id}`),
   revoke: (id) => http.post(`/officer-links/${id}/revoke`),
 };
 
